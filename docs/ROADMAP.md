@@ -1,6 +1,6 @@
 # Roadmap: Future & Deferred Work
 
-This list collects known gaps, shortcuts and possible features found in the current code (v1.1.0). Items are candidates, not commitments.
+This list collects known gaps, shortcuts and possible features found in the current code (v1.2.0). Items are candidates, not commitments.
 
 **Priority:** 🔴 high (blocks visible content or correctness) · 🟡 medium (fidelity / robustness) · 🟢 low (nice to have)
 
