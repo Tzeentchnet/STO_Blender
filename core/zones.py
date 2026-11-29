@@ -15,6 +15,7 @@ See ``docs/formats/zones.md``.
 from __future__ import annotations
 
 import math
+import re
 import struct
 import zlib
 from dataclasses import dataclass, field
@@ -33,6 +34,12 @@ ZONE_ROOT = "bin/geobin/maps/"
 SHARED_INFO = "world_cells_shared.info"
 CELLS_INFO = "world_cells.info"
 
+# A layer archive with no cells is a bare 94-byte hogg; the smallest one holding a cell is ~1 KB.
+EMPTY_LAYER_MAX_BYTES = 256
+# Layers generated at bin time by Genesis (interiors, solar systems, shoebox rooms, points of
+# interest). In zones built this way the "default" layer is empty and these hold the playable map.
+_GENESIS_LAYER_RE = re.compile(r"^(genesis|autogen|shoeboxr_|poir_)")
+
 # SerializablePackedStructStream.method
 PSS_METHOD_BITPACK, PSS_METHOD_ZIP, PSS_METHOD_LARGE_STRINGTABLE = 0, 1, 2
 _PSS_HEADER_BITS = {PSS_METHOD_BITPACK: 24, PSS_METHOD_ZIP: 24, PSS_METHOD_LARGE_STRINGTABLE: 28}
@@ -49,10 +56,33 @@ class ZoneEntry:
     category: str  # first folder below maps/, e.g. "planets", "space", "missions"
     layers: List[str]  # layer names from world_<layer>_entries.hogg
     entries_size: int  # total bytes of the layer entry archives (rough size indicator)
+    layer_sizes: Dict[str, int] = field(default_factory=dict)  # layer -> entry archive bytes
 
     @property
     def display_name(self) -> str:
         return f"{self.name} [{self.category}]"
+
+    def layer_has_cells(self, layer: str) -> bool:
+        size = self.layer_sizes.get(layer)
+        return size is None or size > EMPTY_LAYER_MAX_BYTES
+
+    @property
+    def main_layers(self) -> List[str]:
+        """The layers that make up the zone's main map.
+
+        Normally just ``default``. In about a third of zones ``default`` is empty: Genesis-built
+        maps keep their content in generated layers (``genesisinterior_1``, ``autogensolarsystem``,
+        ``shoeboxr_N``, ``poir_N``), and hand-built multi-region maps split it into named layers
+        (decks, bridges, mission stages). Then the generated layers are used, or failing that every
+        non-empty layer except cutscene ones.
+        """
+        if "default" in self.layers and self.layer_has_cells("default"):
+            return ["default"]
+        full = [s for s in self.layers if self.layer_has_cells(s)]
+        genesis = [s for s in full if _GENESIS_LAYER_RE.match(s.lower())]
+        if genesis:
+            return genesis
+        return [s for s in full if "cutscene" not in s.lower()] or full or self.layers[:1]
 
 
 @dataclass(slots=True)
@@ -283,13 +313,16 @@ class StoZoneCatalog:
             zdir, _, fname = norm.rpartition("/")
             if not zdir.endswith(".zone"):
                 continue
-            info = found.setdefault(zdir, {"layers": [], "size": 0, "shared": False, "orig": entry.path})
+            info = found.setdefault(zdir, {"layers": [], "sizes": {}, "size": 0, "shared": False, "orig": entry.path})
             if fname == SHARED_INFO:
                 info["shared"] = True
                 info["orig"] = entry.path
             elif fname.startswith("world_") and fname.endswith("_entries.hogg"):
-                info["layers"].append(fname[len("world_") : -len("_entries.hogg")])
-                info["size"] += entry.unpacked_size or entry.size
+                layer = fname[len("world_") : -len("_entries.hogg")]
+                size = int(entry.unpacked_size or entry.size)
+                info["layers"].append(layer)
+                info["sizes"][layer] = size
+                info["size"] += size
 
         zones: List[ZoneEntry] = []
         for zdir, info in found.items():
@@ -301,7 +334,7 @@ class StoZoneCatalog:
             rel = zdir[len(ZONE_ROOT) :]
             category = rel.split("/", 1)[0] if "/" in rel else ""
             layers = sorted(info["layers"], key=lambda s: (s != "default", s))
-            zones.append(ZoneEntry(orig_dir, stem, category, layers, int(info["size"])))
+            zones.append(ZoneEntry(orig_dir, stem, category, layers, int(info["size"]), info["sizes"]))
         zones.sort(key=lambda z: (z.category.lower(), z.name.lower()))
         self.zones = zones
         self._by_path = {z.path.lower(): z for z in zones}

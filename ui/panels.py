@@ -151,7 +151,12 @@ class StoImporterSceneProps(PropertyGroup):
     zone_layers: EnumProperty(
         name="Layers",
         items=[
-            ("DEFAULT", "Default Layer", "Only the zone's main 'default' layer"),
+            (
+                "DEFAULT",
+                "Main Layers",
+                "The zone's main map: its 'default' layer, or where that is empty (Genesis-built and "
+                "multi-region maps), the generated or region layers that hold the map, without cutscenes",
+            ),
             ("ALL", "All Layers", "Every layer, including cutscene, holoroom and event layers"),
         ],
         default="DEFAULT",

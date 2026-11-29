@@ -22,7 +22,14 @@ Unlike the hand-decoded `.Bin` databases, these files are read with the engine's
 | `map_snap.hogg` | Minimap tiles (`mapsnap_*.wtex`) | — |
 | `diffuseprobe_*.ldp`, `specularprobe_*.lsp`, `specularprobe_*_tex.hogg` | Baked light probes and probe cubemaps (`.ptex`) | — |
 
-Layers are named by the archive (`world_default_entries.hogg` → `default`). `default` is the playable map. Other layers hold cutscenes, holorooms, event variants and similar.
+Layers are named by the archive (`world_default_entries.hogg` → `default`). Usually `default` is the playable map, and other layers hold cutscenes, holorooms, event variants and similar.
+
+In 513 of the 1,459 zones, `default` is empty: its archive is a bare 94-byte hogg with no cells. The smallest archive that holds a cell is about 1 KB. These zones come in two kinds:
+
+* **Genesis-built maps** (459 zones; most `Solar_System` maps, and `Bre_Zaria_Ground`). The content sits in layers generated at bin time: `autogensolarsystem`, `shoeboxr_N`, `poir_N`, `genesissolarsystem_1`, `genesisminisolsys_1` and `genesisinterior_1`.
+* **Hand-built multi-region maps** (54 zones). The content is split into named layers: decks (`bridge`, `crew_deck`), mission stages (`stage_one` …) or variants (`earth` / `earth_peace`).
+
+`ZoneEntry.main_layers` (the importer's "Main Layers" option) picks `default` when it has cells. Otherwise it takes the non-empty Genesis layers, or failing those, every non-empty layer whose name does not contain `cutscene`. In hand-built maps, variant layers can overlap. Only 4 placeholder zones have no cells in any layer (`Emptymap`, `Emptymap_System`, `Screenshots`, `STO_Headshots`).
 
 ## Placing a model
 

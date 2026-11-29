@@ -246,6 +246,45 @@ def test_live_esd_zone_decodes():
         vfs.close()
 
 
+def test_main_layers_fall_back_when_default_is_empty():
+    from STO_Blender.core.zones import ZoneEntry
+
+    def zone(sizes):
+        return ZoneEntry("p", "z", "c", list(sizes), sum(sizes.values()), dict(sizes))
+
+    # default has content: only default, even with Genesis layers present
+    assert zone({"default": 5000, "autogensolarsystem": 2000}).main_layers == ["default"]
+    # Genesis-built zone: empty default -> the non-empty generated layers
+    z = zone({"default": 94, "autogensolarsystem": 2000, "cutscene": 3000, "shoeboxr_1": 94, "shoeboxr_2": 9000})
+    assert z.main_layers == ["autogensolarsystem", "shoeboxr_2"]
+    assert zone({"default": 94, "genesisinterior_1": 382000}).main_layers == ["genesisinterior_1"]
+    # hand-built multi-region zone: every non-empty layer except cutscenes
+    z = zone({"default": 94, "bridge": 4000, "crew_deck": 8000, "cutscene_bridge": 2000, "holodeck": 94})
+    assert z.main_layers == ["bridge", "crew_deck"]
+    # nothing but cutscenes, or nothing at all
+    assert zone({"default": 94, "cutscene": 2000}).main_layers == ["cutscene"]
+    assert zone({"default": 94}).main_layers == ["default"]
+    # sizes unknown: assume default holds the map
+    assert ZoneEntry("p", "z", "c", ["default", "x"], 0).main_layers == ["default"]
+
+
+def test_live_genesis_zone_imports_from_generated_layer():
+    """Bre_Zaria_Ground keeps everything in 'genesisinterior_1'; its 'default' layer is empty."""
+    from STO_Blender.core.modelheaders import StoModelHeaders
+    from STO_Blender.core.zones import StoZoneCatalog
+
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        cat = StoZoneCatalog(vfs, StoModelHeaders(vfs))
+        z = cat.get_zone("bin/geobin/maps/indoor/bre/bre_zaria_ground/bre_zaria_ground.zone")
+        assert z is not None and z.main_layers == ["genesisinterior_1"]
+        assert not cat.load_zone(z, layers=["default"]).placements
+        zone = cat.load_zone(z, layers=z.main_layers)
+        assert len(zone.placements) > 1000 and zone.lights
+    finally:
+        vfs.close()
+
+
 # --- volumes, interactables, emitters ------------------------------------------------------
 
 

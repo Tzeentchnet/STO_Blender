@@ -150,7 +150,9 @@ def sync_browser_list(context) -> None:
                 entry = items.add()
                 entry.name = zone.display_name
                 entry.vfs_path = zone.path
-                layers = ", ".join(zone.layers[:4]) + (" …" if len(zone.layers) > 4 else "")
+                main = zone.main_layers
+                shown = main + [s for s in zone.layers if s not in main and zone.layer_has_cells(s)]
+                layers = ", ".join(shown[:4]) + (" …" if len(shown) > 4 else "")
                 entry.subtitle = f"{zone.entries_size / 1e6:.1f} MB • layers: {layers}"
     elif props.browser_mode == "MODELS":
         paths = vfs.search_msets(query=q, category=props.model_category, limit=limit)
@@ -689,7 +691,7 @@ class STO_OT_import_zone(Operator):
         resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
-        layers = None if props.zone_layers == "ALL" else [zone.layers[0]]
+        layers = None if props.zone_layers == "ALL" else zone.main_layers
 
         wm = context.window_manager
         wm.progress_begin(0, 100)
@@ -745,6 +747,8 @@ class STO_OT_import_zone(Operator):
         ]
         msg = f"Imported {len(objs):,} objects ({st.get('unique_meshes', 0):,} unique meshes"
         msg += "".join(f", {e}" for e in extras if e) + f") into '{root.name}'"
+        if layers is not None and layers != ["default"]:
+            msg += f" from layer(s) {', '.join(layers)}"
         if loaded.warnings:
             msg += f"; {len(loaded.warnings)} warning(s), see console"
         self.report({"WARNING"} if loaded.warnings else {"INFO"}, msg)
