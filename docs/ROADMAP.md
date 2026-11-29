@@ -72,7 +72,7 @@ Each item links to the code it concerns. The format pages under [`formats/`](for
 |---|---|---|
 | 🟡 | **Schema-driven ParseN decoding** | Partly unblocked: the parse tables can be extracted from `GameClient.exe` ([`tools/gen_world_schema.py`](../tools/gen_world_schema.py)), and [`core/cryptic_struct.py`](../core/cryptic_struct.py) reads both the plain-binary and the bit-packed encoding generically (see [Maps / zones](formats/zones.md)). The other databases still use hand-written record layouts, where several fields are found by **string scanning** (Species, Skelinfos, Costumeskeleton, Objlib tail) or **magic offsets** (Objlib's 25-byte gap, the 640-byte tail skip, "7 skipped sub-structures" in Costumebone). ParseN files embed their own parse tables. A generic table-driven decoder would replace most heuristics and survive game patches. |
 | 🟡 | Full PackedStructStream field decoding | The full bit-packing rules are now known (see [Maps / zones](formats/zones.md#bit-packed-encoding-packedstructstream)). Materials.Bin, Costumetexture.Bin, Costumematerial.Bin and Playercostume.Bin now decode whole records (`PackedStructBin.decode_record`; version-2 streams have a 28-bit length). The other `.Bin` readers still decode only the string-reference list. Numeric and colour fields are skipped or found by a heuristic bit scanner ([`extract_costume_colors`](../core/characters.py)). The `count` code mapping `{1→2, 3→3, 5→4}` is empirical. |
-| 🟡 | Robust Playercostume part parsing | Partly done: all 21,548 records decode as `PlayerCostume` ([`core/player_costume.py`](../core/player_costume.py)), and retail ships use the decoded parts. Characters still infer parts, materials and CTEXs from **string order**, with special cases for CTEX names that collide with CGEO names and for L/R mirroring, and take colours from the heuristic bit scanner. Switching them to `CostumePart` would remove these. |
+| ✅ | ~~Robust Playercostume part parsing~~ | Done: all 21,548 records decode as `PlayerCostume` ([`core/player_costume.py`](../core/player_costume.py)), and retail ships and characters use the decoded parts (CGEO, CMAT, CTEX choices, colours). The string-order inference and the heuristic colour scanner remain only as the fallback for records that do not decode. |
 | 🟢 | Localization | Only `Clientmessagesenglish.Bin` is read. Other languages' message bins could provide localized display names. |
 | 🟢 | Unused sections | `Depen1` / `Extra1` sections and the CrypticS file header are skipped without being interpreted. |
 
@@ -115,7 +115,7 @@ Each item links to the code it concerns. The format pages under [`formats/`](for
 |---|---|---|
 | 🟡 | Costume body morphs and bone scaling | Body slider values are not decoded or applied, so characters import at the default build. |
 | 🟡 | Costume FX | `/costume_fx/` costumes are skipped, and particle or glow FX on costumes are not represented. |
-| 🟢 | Validate colour quad alignment | Character colours are applied only when the scanned quad count matches the CGEO slot or part count, and are otherwise dropped. The decoded `PlayerCostume` parts give each part's colours directly (see *Robust Playercostume part parsing*). |
+| ✅ | ~~Validate colour quad alignment~~ | Done: characters take each part's colours from the decoded `PlayerCostume` parts. The scanned quads are used only by the string-order fallback. |
 
 ## Archives (HOGG)
 

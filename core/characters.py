@@ -12,6 +12,7 @@ from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_mess
 from .hogg import StoVfs
 from .index_cache import restore_catalog_state, save_catalog_state
 from .materials import CostumeGeoRecord, StoMaterialResolver
+from .player_costume import CostumeRecord, decode_costume
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
 
@@ -526,6 +527,46 @@ class StoCharacterCatalog:
                 return self._mset_by_stem[low]
         return None
 
+    def _parts_from_record(self, record: CostumeRecord) -> List[CharacterPartSpec]:
+        """Character parts of a decoded costume: each with its CGEO, CMAT, CTEX choices and colours."""
+        parts: List[CharacterPartSpec] = []
+        seen_cgeo: set[str] = set()
+        for cp in record.parts:
+            cg = self.resolver.get_cgeo(cp.geometry) if cp.geometry else None
+            if cg is None:
+                continue
+            low_cg = cg.name.lower()
+            if low_cg in seen_cgeo:
+                continue
+            seen_cgeo.add(low_cg)
+            mset_path = self._resolve_mset_for_cgeo(cg)
+            if not mset_path:
+                continue
+            mat_name = cp.material if cp.material and self.resolver.has_material_def(cp.material) else ""
+            if not mat_name and cg.materials:
+                mat_name = cg.materials[0]
+            parts.append(
+                CharacterPartSpec(
+                    cgeo_name=cg.name,
+                    bone=cg.bone or cp.bone,
+                    mset_path=mset_path,
+                    model_name=cg.model_name,
+                    material_name=mat_name,
+                    ctex_names=cp.ctex_names,
+                    colors=cp.colors,
+                    skin_color=record.skin_color,
+                )
+            )
+        return parts
+
+    def _skel_path_for(self, entry: CharacterEntry) -> Optional[str]:
+        skel_path = entry.skel_path or (
+            resolve_skeleton_by_name(self.vfs, entry.costume_skeleton, self._costume_skel_map, self._skel_by_stem)
+            if entry.costume_skeleton
+            else None
+        )
+        return skel_path or None
+
     def resolve_character_parts(
         self,
         entry: CharacterEntry,
@@ -534,6 +575,14 @@ class StoCharacterCatalog:
         self.ensure_loaded()
         if self._player_costumes is None:
             return [], None
+
+        # The costume decoded with the client's ParseTable gives every part's CMAT, CTEX choices and
+        # colours exactly. The string scan below is the fallback for records that do not decode.
+        record = decode_costume(self._player_costumes, entry.costume_id)
+        if record is not None and record.parts:
+            parts = self._parts_from_record(record)
+            if parts:
+                return parts, self._skel_path_for(entry)
 
         strings = self._player_costumes.get_strings(entry.costume_id)
         if not strings:
@@ -623,12 +672,7 @@ class StoCharacterCatalog:
             for part, quad in zip(parts, quads):
                 part.colors = quad
 
-        skel_path = entry.skel_path or (
-            resolve_skeleton_by_name(self.vfs, entry.costume_skeleton, self._costume_skel_map, self._skel_by_stem)
-            if entry.costume_skeleton
-            else None
-        )
-        return parts, (skel_path or None)
+        return parts, self._skel_path_for(entry)
 
     def search_characters(
         self,

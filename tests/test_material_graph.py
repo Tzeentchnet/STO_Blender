@@ -7,7 +7,9 @@ import pytest
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.material_db import (
     GFX_DECAL,
+    GFX_NO_TINT,
     GFX_TRANSPARENT,
+    GRAPH_HANDLES_COLOR_TINT,
     GRAPH_NO_ALPHA_CUTOUT,
     GraphOp,
     MaterialDatabase,
@@ -113,6 +115,17 @@ def test_material_graph_alpha_modes():
     assert g.alpha_blended and g.decal
     g.gfx_flags = GFX_TRANSPARENT
     assert g.alpha_blended and not g.decal
+
+
+def test_material_graph_engine_tint():
+    # applyVertexColorTint: templates that do not tint themselves are tinted by Color0
+    g = MaterialGraph(material="m", template="t", ops={}, output="")
+    assert g.engine_tint
+    g.graph_flags = GRAPH_HANDLES_COLOR_TINT
+    assert not g.engine_tint
+    g.graph_flags = 0
+    g.gfx_flags = GFX_NO_TINT
+    assert not g.engine_tint
 
 
 # ---------------------------------------------------------------------------------------------

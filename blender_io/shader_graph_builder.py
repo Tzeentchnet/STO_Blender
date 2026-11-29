@@ -545,6 +545,14 @@ class GraphTranslator:
         op = g.output_op
         lit = self.inp(op, "LitColor", 3).xyz()
         unlit = self.inp(op, "UnlitColor", 3).xyz() if self.connected(op, "UnlitColor") else ZERO
+        if g.engine_tint:
+            # applyVertexColorTint: templates that do not tint themselves are tinted by Color0
+            # (object colour x vertex colour), e.g. a helmet visor takes its costume colour 0.
+            c0 = self.color0().xyz()
+            if not (_is_const(lit) and lit == ZERO):
+                lit = self.vec("MULTIPLY", lit, c0)
+            if not (_is_const(unlit) and unlit == ZERO):
+                unlit = self.vec("MULTIPLY", unlit, c0)
 
         # Reflection weights (output.phl): reflection_weight = RW * (1 - RAP) blends the albedo towards
         # albedo * env; reflection_add_weight = RW * RAP adds env * weight on top.

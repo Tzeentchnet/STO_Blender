@@ -106,6 +106,18 @@ def test_character_catalog_tholian_and_species():
         assert len(pris_parts) >= 10
         assert all(p.colors is not None for p in pris_parts)
 
+        # Parts, CTEXs and colours come from the decoded PlayerCostume record
+        azura = cat.get_character("Msn_Strandedinspace_Azuracrew_F_04")
+        azura_parts, _ = cat.resolve_character_parts(azura)
+        assert len(azura_parts) == 10  # no spurious part for the Kreetassan_01 CMAT
+        assert all(p.colors is not None for p in azura_parts)
+        lower = next(p for p in azura_parts if p.cgeo_name == "F_Uniforml_G0_02")
+        assert lower.colors[0] == (46, 42, 38, 255)
+        worf = cat.get_character("Boff_Holo_Unique_Worf_M_01")
+        worf_head = next(p for p in cat.resolve_character_parts(worf)[0] if p.cgeo_name == "M_Head_Worf_01")
+        assert "M_Head_Worf_01" in worf_head.ctex_names
+        assert worf_head.skin_color == (80, 68, 56, 255)
+
         # Filters work cleanly
         anim_chars = cat.search_characters("tholian", only_animated=True)
         assert len(anim_chars) >= 10

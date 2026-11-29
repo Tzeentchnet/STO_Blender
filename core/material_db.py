@@ -262,6 +262,15 @@ class MaterialGraph:
     def unlit(self) -> bool:
         return bool(self.gfx_flags & GFX_UNLIT)
 
+    @property
+    def engine_tint(self) -> bool:
+        """Whether the engine multiplies the lit and unlit colour by ``Color0``.
+
+        ``applyVertexColorTint`` (``output_inc.hlsl``) does it for every template without
+        ``HANDLES_COLOR_TINT``. ``NoTint`` materials are taken to be drawn untinted.
+        """
+        return not (self.graph_flags & GRAPH_HANDLES_COLOR_TINT) and not (self.gfx_flags & GFX_NO_TINT)
+
     def texture_names(self) -> List[str]:
         out: List[str] = []
         for op in self.ops.values():

@@ -129,7 +129,7 @@ The output is the record's **ordered list of referenced strings**. It includes i
 
 ### Packed fields (Playercostume colors)
 
-Numeric fields sit between the record header and the string list. The addon does not decode them generally. It does use one heuristic scanner, `extract_costume_colors` in [`characters.py`](../../core/characters.py), to recover costume **RGBA colors**:
+Numeric fields sit between the record header and the string list. The addon does not decode them generally. It keeps one heuristic scanner, `extract_costume_colors` in [`characters.py`](../../core/characters.py), to recover costume **RGBA colors** for the few character records that do not decode as `PlayerCostume` (the decoded record gives each part's colours exactly):
 
 * A packed `u8` is: 1 presence bit (0 = present), then a 3-bit code (same `c3` mapping as above). An escape value of 7 extends to 4 bits (values `4 + c4`) and then 8 bits (`19 + c8`).
 * An RGBA color is 4 such values separated by 1-bit separators (`1,1,1,0`). Leading-zero variants compress the color, with prefixes `0x3FD` (10 bits) or a single `1` bit.

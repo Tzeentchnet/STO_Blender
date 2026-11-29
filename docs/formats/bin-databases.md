@@ -202,11 +202,11 @@ The whole record decodes as `PlayerCostume` (see [Whole records](#whole-records-
 
 `ColorLink` / `MaterialLink` are the tailor's "same colours / material on every part" switches. The record already holds each part's resolved values, so the importer ignores them.
 
-**Retail ships** use these parts: each part's CGEO, CMAT, CTEX choices and colours go straight to the material builder. Parts whose geometry has no `.mset` are skipped. A part's material falls back to its CGEO default when `Material` is not a known CMAT or Materials.Bin name. 2,121 of 2,149 retail ships carry costume colours and 1,286 carry CTEX choices. The rest (vanity shields) have no parts. Characters still use the string list below.
+**Retail ships** use these parts: each part's CGEO, CMAT, CTEX choices and colours go straight to the material builder. Parts whose geometry has no `.mset` are skipped. A part's material falls back to its CGEO default when `Material` is not a known CMAT or Materials.Bin name. 2,121 of 2,149 retail ships carry costume colours and 1,286 carry CTEX choices. The rest (vanity shields) have no parts. **Characters** use the decoded parts the same way: 17,590 of 17,592 catalogued characters decode with parts, and every part carries its colours. The record's `ColorSkin` is the skin colour.
 
 ### String list interpretation
 
-The string-order fallback, used for characters and for ship costumes that do not decode:
+The string-order fallback, used for character and ship costumes that do not decode:
 
 | Position / content | Meaning |
 |---|---|
