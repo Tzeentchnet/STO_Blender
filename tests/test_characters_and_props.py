@@ -141,7 +141,8 @@ def test_prop_catalog_objlib_dyncostume_and_objects():
         prefabs = [p for p in pcat.props if p.category == "PREFABS"]
         weapons = [p for p in pcat.props if p.category == "WEAPONS"]
         animated = [p for p in pcat.props if p.category == "ANIMATED"]
-        assert len(prefabs) > 30000
+        # ~25.5k: light kits holding only Lights.Mset markers (~15k groups) are not listed
+        assert len(prefabs) > 20000
         assert len(weapons) > 500
         assert len(animated) > 500
 
@@ -847,6 +848,18 @@ def test_collision_filter_keeps_collectors_and_collars():
         "_X_Collector_Coll",
     ):
         assert is_helper(helper), helper
+
+
+def test_light_marker_models_are_helpers():
+    from STO_Blender.core.props import is_collision_or_helper_name as is_helper
+
+    # Light kits place the Lights.Mset marker meshes; the group is named after the light.
+    assert is_helper("Gen_Weapons_Platform_Green_Ulight_01", "Omni_Light")
+    assert is_helper("Some_Spot", "Spot_Light_ShadowsON")
+    assert is_helper("Some_Light", "Vertex_Light")
+    # The light fixture geometry itself stays.
+    assert not is_helper("_Gen_Weapons_Platform_Ulight_01", "_Gen_Weapons_Platform_ULight_01")
+    assert not is_helper("Omni_Light_Fixture_01", "Omni_Light_Fixture_01")
 
 
 def test_objlib_tree_instance_limit_reports_truncation():

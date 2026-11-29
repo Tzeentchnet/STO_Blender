@@ -28,8 +28,23 @@ _COLLISION_OR_HELPER_TOKENS = (
     "_occluder",
     "diffuse_probe",
     "light_probe",
+    "specular_probe",
     "sound_emitter",
     "invisible",
+)
+
+# Editor markers for light kits (Bin/Geobin/Ol/S/L/Lights.Mset, material Light_Objects): the
+# engine draws a light there, not this mesh. Matched on the model name only, as the group
+# holding one is named after the light (e.g. Gen_Weapons_Platform_Green_Ulight_01).
+_LIGHT_MARKER_MODELS = frozenset(
+    (
+        "omni_light",
+        "omni_light_character",
+        "spot_light",
+        "spot_light_character",
+        "spot_light_shadowson",
+        "vertex_light",
+    )
 )
 
 
@@ -143,6 +158,8 @@ class PropEntry:
 
 def is_collision_or_helper_name(name: str, model_name: str = "") -> bool:
     """Return True if an Objlib GroupDef / model is a collision proxy or lighting/sound helper."""
+    if model_name.strip().lower() in _LIGHT_MARKER_MODELS:
+        return True
     low = f"{name} {model_name}".lower()
     if _COLLISION_TOKEN_RE.search(low) or any(tok in low for tok in _COLLISION_OR_HELPER_TOKENS):
         return True
