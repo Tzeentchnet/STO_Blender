@@ -52,7 +52,7 @@ out = albedo * diffuse_light + spec_color * spec_light + refl_add_weight * env +
 
 Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `IsDXT5nm = 1` is `dxt5nmExpand`: `xy = rangeExpand(texel.wy)`, `z = sqrt(saturate(1 − x² − y²))`, with alpha `AlphaIfDXT5nm`. The material says which form a map uses, so no guessing from names or channels is needed. Normals are applied in tangent space (`fromTangentSpace(tangent, binormal, normal, n)`).
 
-`Color0` is the vertex colour (the engine's colour 0). Templates use it for vertex lighting, reflection masks and texture blends. Ship hulls carry mostly black vertex colours with baked glow near the nacelles.
+`Color0` is the object colour times the vertex colour (`getColor0` in `vs_inc.hlsl`: `cbPerObject.color0 × vertex_color`). The object colour is "tint colour 0" (`color0.op`), which a costume sets. Templates use `Color0` for vertex lighting, reflection masks and texture blends. Ship hulls carry mostly black vertex colours with baked glow near the nacelles.
 
 ### In Blender
 
@@ -73,9 +73,10 @@ Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `
 Engine inputs:
 
 * `Time` is a Value node driven by `frame / fps`, so `TexScrollScale`, `Scroll` and `TexCellScroll` materials animate.
-* `Color0` is a `Color` attribute node, or costume colour 0 when the costume supplies colours. Meshes without a colour stream are imported with a white `Color` attribute, because the engine's `Color0` is white then: ship window pods (`Federation_Ship_01`, `LitColor = Diffuse × Color0`) would otherwise render black.
+* `Color0` is a `Color` attribute node, multiplied by costume colour 0 when the costume supplies colours (a white colour 0 adds no node). Using colour 0 alone, without the vertex colour, lit ship hulls at full strength through their `Vertex_Color × 2` vertex-lighting term. Meshes without a colour stream are imported with a white `Color` attribute, because the engine's `Color0` is white then: ship window pods (`Federation_Ship_01`, `LitColor = Diffuse × Color0`) would otherwise render black.
 * Costume colours 1–3 replace the `ColorValue` ops named `Color1` … `Color3`. They are 8-bit and used unconverted, because the graph runs in gamma space.
-* Skin templates get the skin colour as `Color0` and keep their own `Color1` – `Color3`.
+* Skin templates get the skin colour as costume colour 0 and keep their own `Color1` – `Color3`.
+* Ships and characters pass each costume part's colours and CTEX choices. For ships they come from the decoded `PlayerCostume` parts (see [`.Bin` databases](bin-databases.md#parts-schema-decoded)). A ship's trim is the part's `PatternTexture` CTEX (e.g. `Trim_3_C`), which swaps the template's `TrimLink_C` tint map. The tint map's R/G/B pick `Color1` – `Color3`, and its alpha is the tint mask.
 
 Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when ops were approximated, `sto_approximated_ops` as custom properties.
 

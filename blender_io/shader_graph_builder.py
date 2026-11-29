@@ -305,15 +305,18 @@ class GraphTranslator:
         return self._time
 
     def color0(self) -> Val:
-        """``Color0``: the vertex colour (costume colour 0 when the costume supplies one)."""
+        """``Color0`` (``getColor0`` in ``vs_inc.hlsl``): the object colour times the vertex colour.
+
+        The object colour is costume colour 0 when the costume supplies colours, else white.
+        """
         if self._color0 is None:
-            if self.tint_colors:
-                self._color0 = Val.const(self.tint_colors[0])
-            else:
-                node = self._new("ShaderNodeAttribute", "Color0 (vertex colour)")
-                node.attribute_type = "GEOMETRY"
-                node.attribute_name = VERTEX_COLOR_NAME
-                self._color0 = Val(node.outputs["Vector"], node.outputs["Alpha"])
+            node = self._new("ShaderNodeAttribute", "Color0 (vertex colour)")
+            node.attribute_type = "GEOMETRY"
+            node.attribute_name = VERTEX_COLOR_NAME
+            vcol = Val(node.outputs["Vector"], node.outputs["Alpha"])
+            if self.tint_colors and tuple(self.tint_colors[0]) != (1.0, 1.0, 1.0, 1.0):
+                vcol = self.v_bin("MULTIPLY", vcol, Val.const(self.tint_colors[0]))
+            self._color0 = vcol
         return self._color0
 
     # -- graph walking ---------------------------------------------------------------------------

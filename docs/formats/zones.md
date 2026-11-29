@@ -184,6 +184,7 @@ Recovered from `bitstream.c` / `structpack.c` in the client:
   * BOOL: no bits; presence flips the default.
   * BIT: `packed(bit width)`.
   * Pooled string: the next string ref if new, else a `1 bit 0` followed by a `ceil(log2 n)`-bit back-reference.
+  * Non-pooled string: inline 8-bit characters up to a NUL (found in `Playercostume.Bin`, `PCTexWords.Text`).
 * **Bit widths** are filled into the tables at runtime. Known width other than 1: `MaterialDrawParsed.fallback_idx` = 6. It was found by requiring the stream to decode to exactly `L` bits.
 
 ## Not imported (yet)

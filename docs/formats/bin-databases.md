@@ -56,7 +56,7 @@ So a `Float 2` input such as `Scale = (7, 7)` takes 13 + 2 × 34 + 2 = 83 bits, 
 
 ### Whole records (schema-decoded)
 
-Each record is a whole bit-packed struct, decoded with the client's ParseTables (`core/material_schema.py`) by `PackedStructBin.decode_record`. The record starts with its length `L` in **16 bits** (stream version 0, Materials.Bin), 24 bits (version 1) or **28 bits** (version 2: Costumetexture.Bin, Costumematerial.Bin, Playercostume.Bin). The struct follows, then at `L` the string list described above. Struct encoding is as in [Maps / zones](zones.md#bit-packed-encoding-packedstructstream). In addition, a reference field (`TOK_REFERENCE`, e.g. `PhysicalProperties`) is stored as a pooled string, and `MaterialData.MaxReflectResolution` is 8 bits wide. The plain-binary templates in the leading list store `FN` (CurrentFile) as a u32 index into `Files1`.
+Each record is a whole bit-packed struct, decoded with the client's ParseTables (`core/material_schema.py`) by `PackedStructBin.decode_record`. The record starts with its length `L` in **16 bits** (stream version 0, Materials.Bin), 24 bits (version 1) or **28 bits** (version 2: Costumetexture.Bin, Costumematerial.Bin, Playercostume.Bin). The struct follows, then at `L` the string list described above. Struct encoding is as in [Maps / zones](zones.md#bit-packed-encoding-packedstructstream). In addition, a reference field (`TOK_REFERENCE`, e.g. `PhysicalProperties`) is stored as a pooled string, a non-pooled string (e.g. `PCTexWords.Text`) is stored inline as 8-bit characters up to a NUL, and `MaterialData.MaxReflectResolution` is 8 bits wide. The plain-binary templates in the leading list store `FN` (CurrentFile) as a u32 index into `Files1`.
 
 | Database | Struct | Records | Decode exactly |
 |---|---|---|---|
@@ -64,6 +64,7 @@ Each record is a whole bit-packed struct, decoded with the client's ParseTables 
 | `Materials.Bin` | `MaterialData` | 19,871 | 19,869 |
 | `Costumetexture.Bin` | `PCTextureDef` | 4,975 | 4,975 |
 | `Costumematerial.Bin` | `PCMaterialDef` | 6,403 | 6,403 |
+| `Playercostume.Bin` | `PlayerCostume` ([`core/costume_schema.py`](../../core/costume_schema.py)) | 21,548 | 21,548 |
 
 What the fields mean, and how the importer uses them, is on [Materials & textures](materials.md#shader-templates-and-material-values). The op-input bit layout above is the `OperationValue` list of `MaterialData`, read by position (the terrain importer still uses that shortcut).
 
@@ -185,7 +186,27 @@ Ship species also define the **ship kits**. A kit collects every CGEO whose scop
 
 Names ending in `_unlock` are skipped.
 
+### Parts (schema-decoded)
+
+The whole record decodes as `PlayerCostume` (see [Whole records](#whole-records-schema-decoded)); [`core/player_costume.py`](../../core/player_costume.py) reads it. The fields the importer uses:
+
+| Field | Meaning |
+|---|---|
+| `Skeleton` | Costume skeleton name |
+| `ColorSkin` | Skin colour, RGBA U8 |
+| `Part[]` | One entry per costume bone (`PCPart`) |
+| `Part.Bone`, `Part.Geometry` | Costume bone and its **CGEO** |
+| `Part.Material` | The part's **CMAT** (or a Materials.Bin name) |
+| `Part.PatternTexture`, `DetailTexture`, `SpecularTexture`, `DiffuseTexture` | **CTEX** chosen for the CMAT's slots, e.g. the ship trim `Trim_3_C` (swaps `TrimLink_C`). Unset: the CMAT's default (`TrimLink_C` is itself a texture). `None` means no choice |
+| `Part.Color_0` … `Color_3` | The part's tint colours, RGBA U8. Fixed arrays are sparse, so an omitted channel is 0 |
+
+`ColorLink` / `MaterialLink` are the tailor's "same colours / material on every part" switches. The record already holds each part's resolved values, so the importer ignores them.
+
+**Retail ships** use these parts: each part's CGEO, CMAT, CTEX choices and colours go straight to the material builder. Parts whose geometry has no `.mset` are skipped. A part's material falls back to its CGEO default when `Material` is not a known CMAT or Materials.Bin name. 2,121 of 2,149 retail ships carry costume colours and 1,286 carry CTEX choices. The rest (vanity shields) have no parts. Characters still use the string list below.
+
 ### String list interpretation
+
+The string-order fallback, used for characters and for ship costumes that do not decode:
 
 | Position / content | Meaning |
 |---|---|

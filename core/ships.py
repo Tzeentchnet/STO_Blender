@@ -11,6 +11,7 @@ from .atrk import count_importable_animations_for_skeletons
 from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages, read_pstr
 from .hogg import StoVfs
 from .materials import CostumeGeoRecord, StoMaterialResolver
+from .player_costume import decode_costume
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
 _KIT_PREFIX_RE = re.compile(r"^(?:geo_)?(ship_[a-z0-9]+_[a-z0-9]+)_", re.IGNORECASE)
@@ -24,6 +25,8 @@ class ShipPartSpec:
     model_name: str
     material_name: str
     part_kind: str  # "hull", "winpod", "decal"
+    ctex_names: Tuple[str, ...] = ()
+    colors: Optional[Tuple[Tuple[int, int, int, int], ...]] = None
 
 
 @dataclass(slots=True)
@@ -478,6 +481,38 @@ class StoShipCatalog:
         self._skel_resolve_cache[cache_key] = hit
         return hit
 
+    def _parts_from_record(self, record) -> List[ShipPartSpec]:
+        """Ship parts of a decoded costume: each with its CGEO, CMAT, CTEX choices and colours."""
+        parts: List[ShipPartSpec] = []
+        seen_cgeo = set()
+        for cp in record.parts:
+            cg = self.resolver.get_cgeo(cp.geometry) if cp.geometry else None
+            if cg is None:
+                continue
+            low_cg = cg.name.lower()
+            if low_cg in seen_cgeo:
+                continue
+            seen_cgeo.add(low_cg)
+            mset_path = self._resolve_mset_for_cgeo(cg)
+            if not mset_path:
+                continue
+            mat_name = cp.material if cp.material and self.resolver.has_material_def(cp.material) else ""
+            if not mat_name and cg.materials:
+                mat_name = cg.materials[0]
+            parts.append(
+                ShipPartSpec(
+                    cgeo_name=cg.name,
+                    bone=cp.bone or cg.bone,
+                    mset_path=mset_path,
+                    model_name=cg.model_name,
+                    material_name=mat_name,
+                    part_kind=classify_ship_part_kind(cg.name, cg.bone, mset_path),
+                    ctex_names=cp.ctex_names,
+                    colors=cp.colors,
+                )
+            )
+        return parts
+
     def resolve_retail_ship_parts(
         self,
         entry: RetailShipEntry,
@@ -487,6 +522,14 @@ class StoShipCatalog:
         if self._player_costumes is None:
             return [], None
 
+        record = decode_costume(self._player_costumes, entry.costume_id)
+        if record is not None and record.parts:
+            parts = self._parts_from_record(record)
+            if parts:
+                skel_name = record.skeleton or entry.skeleton_name
+                return parts, self.resolve_skeleton_path(skel_name, fallback_code=entry.species_id)
+
+        # Fallback: infer parts and materials from the record's string order.
         strings = self._player_costumes.get_strings(entry.costume_id)
         if not strings:
             return [], None

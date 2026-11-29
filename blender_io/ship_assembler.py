@@ -261,6 +261,8 @@ def import_retail_ship(
             skip_hidden=True,
             target_model_name=part.model_name or None,
             material_override=part.material_name,
+            preferred_ctexs=part.ctex_names,
+            tint_colors=part.colors,
             model_headers=model_headers,
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",

@@ -181,6 +181,14 @@ class BitpackReader:
         if (tok in _STRING_TYPES and (typ & F_POOL_STRING)) or tok == TOK_REFERENCE:
             # A reference (e.g. MaterialData.PhysicalProperties) is stored as the referent's name.
             return self._read_pooled_string()
+        if tok in _STRING_TYPES:
+            # A non-pooled string is stored inline: 8-bit characters up to a NUL (e.g. PCTexWords.Text).
+            chars = bytearray()
+            while True:
+                ch = br.read(8)
+                if not ch:
+                    return chars.decode("latin-1")
+                chars.append(ch)
         raise StructDecodeError(f"{owner}.{fname}: unsupported bit-packed type {tok}")
 
     def _read_pooled_string(self) -> Optional[str]:

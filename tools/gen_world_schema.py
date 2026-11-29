@@ -8,7 +8,8 @@ char *format_string}``. Each table starts with a header entry (``type == 0x04000
 This tool finds those tables in the PE image and writes a subset as plain Python data: the
 closure of one set of root structs (see ``SETS``). ``world`` is what the zone importer needs
 (the world-cell structs), ``materials`` what the material importer needs (``Materials.Bin``
-records and shader templates, ``Costumetexture.Bin`` / ``Costumematerial.Bin`` records).
+records and shader templates, ``Costumetexture.Bin`` / ``Costumematerial.Bin`` records), ``costumes``
+the ``Playercostume.Bin`` records.
 Run it after a game patch changes those structs. The worldcell CRC check in ``core/zones.py`` reports when that is needed
 for zones; for materials, ``MaterialDatabase`` reports records that no longer decode.
 
@@ -16,6 +17,7 @@ Requires ``pefile`` (developer tool only; the addon itself does not need it).
 
     python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/world_schema.py
     python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/material_schema.py materials
+    python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/costume_schema.py costumes
 """
 
 from __future__ import annotations
@@ -44,6 +46,11 @@ SETS = {
         ("MaterialData", "ShaderTemplate", "PCTextureDef", "PCMaterialDef"),
         "MATERIAL_SCHEMA",
         "the STO material, shader-template and costume-texture structs",
+    ),
+    "costumes": (
+        ("PlayerCostume",),
+        "COSTUME_SCHEMA",
+        "the STO player-costume structs (``Playercostume.Bin`` records)",
     ),
 }
 HEADER_TYPE = 0x0400000000000000
