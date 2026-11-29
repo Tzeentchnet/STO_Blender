@@ -18,7 +18,7 @@ A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importin
 - [docs/ROADMAP.md](docs/ROADMAP.md): known gaps and deferred / future work.
 
 ## Installation in Blender 5.2
-1. Install the packaged extension ZIP at `dist/sto_importer-1.2.0.zip` (build it with Blender's extension builder if needed).
+1. Install the packaged extension ZIP at `dist/sto_importer-1.3.0.zip` (build it with Blender's extension builder if needed).
 2. In Blender 5.2: **Edit -> Preferences -> Get Extensions -> Install from Disk** (or symlink/copy into `%APPDATA%\Blender Foundation\Blender\5.2\extensions\user_default\sto_importer`).
 3. Enable **Star Trek Online Importer** and verify the **STO Piggs Directory** (`G:\SteamLibrary\steamapps\common\Star Trek Online\Star Trek Online\Live\piggs` or click **Auto-Detect**).
 4. Open the **3D Viewport -> N-Panel -> STO Importer** tab (or **File -> Import** for standalone `.mset`, `.wtex`/`.htex`, `.skel` files).
