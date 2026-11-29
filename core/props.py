@@ -419,7 +419,12 @@ class StoPropCatalog:
                     break
                 sub = rec[q + 4 : cend]
                 (cuid,) = struct.unpack_from("<i", sub, 0)
-                cname, sq = read_pstr(sub, 8)
+                # Two padded strings precede the transform. Most refs leave the first empty and
+                # name the instance in the second; about half (e.g. the orbital platform kits)
+                # do the reverse, so the transform offset depends on both lengths.
+                first, sq = read_pstr(sub, 4)
+                second, sq = read_pstr(sub, sq)
+                cname = second or first
                 pos3 = (0.0, 0.0, 0.0)
                 rot3 = (0.0, 0.0, 0.0)
                 scl3 = (1.0, 1.0, 1.0)

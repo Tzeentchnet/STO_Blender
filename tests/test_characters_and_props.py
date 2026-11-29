@@ -908,3 +908,23 @@ def test_largest_live_prefab_expands_fully_by_default():
         assert stats.instances + stats.skipped_by_instance_limit == biggest.mesh_count
     finally:
         vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_objlib_child_refs_named_in_first_string_keep_their_transforms():
+    # Orbitalplatform_Romulan_Xl_02_53& names its children in the first of the two strings
+    # before the transform; reading the name at a fixed offset dropped every placement.
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        pcat = StoPropCatalog(vfs, StoMaterialResolver(vfs), StoModelHeaders(vfs))
+        pcat.ensure_loaded()
+        hits = [p for p in pcat.search_props("Orbitalplatform_Romulan_Xl_02_53&", category="PREFABS")]
+        assert hits
+        gd = pcat._objlib_groups[hits[0].uid]
+        assert len(gd.children) == 5
+        for ch in gd.children:
+            assert ch.name.startswith(("Gen_Weapons_Platform_Ulight_01", "_Gen_Space_Weaponplatform_Prop_Sm_02"))
+            assert ch.scale == pytest.approx((1.0, 1.0, 1.0))
+        assert len({tuple(round(v, 3) for v in ch.pos) for ch in gd.children}) == 5
+    finally:
+        vfs.close()
