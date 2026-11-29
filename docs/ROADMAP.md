@@ -1,0 +1,132 @@
+# Roadmap: Future & Deferred Work
+
+This list collects known gaps, shortcuts and possible features found in the current code (v1.1.0). Items are candidates, not commitments.
+
+**Priority:** 🔴 high (blocks visible content or correctness) · 🟡 medium (fidelity / robustness) · 🟢 low (nice to have)
+
+Each item links to the code it concerns. The format pages under [`formats/`](formats/) describe the current behavior.
+
+---
+
+## Skeletons & Animation (SKEL / ATRK)
+
+| | Item | Notes |
+|---|---|---|
+| ✅ | ~~Decode wavelet-compressed `.atrk` clips~~ | Done: `compression_flag == 1` clips (zlib'd u16 CDF 9/7 coefficients per Euler/position/scale channel) now decode. See [ATRK format](formats/atrk.md#compressed-clips-compression_flag--1). |
+| 🟢 | Thin out per-frame keys from compressed clips | Decoded clips are keyed on every frame. Removing keys that linear interpolation already predicts (within a tolerance) would cut Action size. |
+| 🟡 | Replace path-based clip↔skeleton matching | `find_animations_for_skeleton` uses hard-coded folders for the two canonical humanoids, a mirror-folder rule and a stem-token fallback. Better data sources would be skeleton→animation-set links in `Skelinfos.Bin`, `Costumeskeleton.Bin` or the animation-graph `.Bin` files. |
+| 🟡 | Interpret `data_size`, header `version` / `unk*` fields and extra bone `flags` bits | These are parsed and discarded in `.atrk` / `.skel`. Validating against them would catch truncated or misparsed files. |
+| 🟡 | Confirm the frame rate per clip | 30 fps is assumed everywhere. Check whether any header field stores the rate or clip duration. |
+| 🟢 | Interpolation fidelity | Keys are imported with **linear** interpolation. Check how the engine blends quaternions (slerp vs. nlerp) and whether curves should be resampled. |
+| 🟢 | NLA / clip library UX | Import clips as NLA strips or an asset-library pose set, with a picker for the active clip instead of the Action Editor. |
+| 🟢 | Facial animation and body morphs | `scale_bulk` / `scale_physique` clips are deprioritized rather than understood. Costume body sliders (bone scaling from `Playercostume`) are not applied to the armature. |
+
+## Models (MSET)
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Import `BLK_TANGENTS` / `BLK_BINORMS` | Currently ignored. Blender recomputes tangents. Importing them would only matter for exact normal-map matching or round-tripping. |
+| 🟡 | Identify `BLK_VERTS2` / `BLK_NORMS2` | Probably morph or blend-shape targets. If so, they map onto Blender shape keys. |
+| 🟡 | Decode unknown ModelData ranges | Bytes `0x10–0x1F` and `0xB0–0xDB` of each LOD chunk, plus the 12-byte per-model trailer (labelled "collision/extra"). Possible contents: bounds, collision data, LOD distances. |
+| 🟡 | Version-aware parsing (v13 vs v14) | The parser ignores `version`. Document the differences, and reject or warn on unknown versions. |
+| 🟢 | Verify the header CRC | `crc` is read but not checked. |
+| 🟢 | Multi-LOD import | Import every LOD (including `_L1…_L4` sibling models) as a LOD collection, or with a viewport LOD switcher, instead of one `lod_index`. |
+| 🟢 | Use the `Files1` dependency list | `MsetFile.dependencies` is parsed but unused. It could drive pre-fetching or show which source files a model came from. |
+
+## Textures (WTEX / HTEX / CRN)
+
+| | Item | Notes |
+|---|---|---|
+| 🔴 | **Declare or vendor Pillow** | [`wtex.py`](../core/wtex.py) imports `PIL.Image` to decode DDS, but [`blender_manifest.toml`](../blender_manifest.toml) declares no `wheels`. Confirm Pillow is available in Blender 5.2's bundled Python. If it isn't, ship it as a wheel or replace it with a built-in NumPy BCn decoder. The Crunch path already produces raw blocks, so only DXT1/3/5 and BC4/5 decoding would be needed. |
+| 🟡 | Crunch `DXT3` support | The header is recognized, but the transcoder raises "Unsupported Crunch format". |
+| 🟡 | Crunch `DXT5_CCXY` (YCoCg) colour conversion | Emitted as plain DXT5. Colours will be wrong if any STO texture uses it. |
+| 🟡 | Crunch `DXN_YX` channel swap | Both DXN variants are written as `ATI2` with no X/Y swap. |
+| 🟡 | Crunch performance | The Huffman decode loop is pure Python, so 2K and 4K textures are slow. Options: vectorize per-chunk decoding, cache decoded PNGs on disk keyed by archive path + timestamp, or add a compiled fast path. External `crunch.exe` is the current workaround. |
+| 🟡 | Parse the `.wtex` header | Only `hdr_size` is read. The remaining fields probably hold dimensions, format, flags and mip count. They could validate payloads and carry sampler hints (wrap/clamp, sRGB). |
+| 🟢 | Mip levels and cubemaps | Only level 0, face 0 is decoded. Cubemaps (`faces > 1`) and array textures are unsupported. They matter for skyboxes and reflection maps. |
+| 🟢 | Enable CRC checks in debug mode | `verify_crc` exists but is never turned on. |
+| 🟢 | Make normal-map detection explicit | Detection uses suffixes, Crunch swizzle formats and channel statistics (`b_std < 0.02`). Wrong guesses can garble masks named `_n…`. Prefer the slot label from Materials.Bin when it is known. |
+
+## Materials
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Animated `Multi_Scroll` materials | Scrolling layers are imported as static emission. Read the scroll speeds from Materials.Bin and drive a Mapping node. |
+| 🟡 | Reflection and environment maps | `ReflectionTexture`, `ColorSpec_Reflection_Map` and `*_spheremap` / `*_cubemap` are ignored. Ship hulls in particular lose their metallic look. |
+| 🟡 | Detail normals | `Detail`, `OverallDetailNormal` and `RovingNormal` are ignored. They could be layered with a second Normal Map / Bump node. |
+| 🟡 | Read material constants | Only texture references are decoded from Materials.Bin. Numeric shader parameters (colours, glow strength, specular exponent, scroll rates) sit in the PSS stream and are not decoded. |
+| 🟡 | Ship paint schemes and colours | Ship costume colours (and Playercostume colour quads for ships) are not applied. Hull tint and pattern masks would follow the character tint path. |
+| 🟢 | Tune or replace the hand-picked constants | Roughness map ranges (0.22 … 0.88), diffuse lift factors (×2.2 / ×2.6 / ×3.0), emission strengths and translucency ranges were tuned by eye. |
+| 🟢 | Tessellation height maps | `Tesselation_Heightmap` is ignored. It could drive displacement. |
+| 🟢 | Fewer heuristic name lists | Transparency keywords, placeholder names and the ignored-texture list are hard-coded. Driving them from shader template data would be more robust. |
+
+## `.Bin` Databases
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | **Schema-driven ParseN decoding** | Partly unblocked: the parse tables can be extracted from `GameClient.exe` ([`tools/gen_world_schema.py`](../tools/gen_world_schema.py)), and [`core/cryptic_struct.py`](../core/cryptic_struct.py) reads both the plain-binary and the bit-packed encoding generically (see [Maps / zones](formats/zones.md)). The other databases still use hand-written record layouts, where several fields are found by **string scanning** (Species, Skelinfos, Costumeskeleton, Objlib tail) or **magic offsets** (Objlib's 25-byte gap, the 640-byte tail skip, "7 skipped sub-structures" in Costumebone). ParseN files embed their own parse tables. A generic table-driven decoder would replace most heuristics and survive game patches. |
+| 🟡 | Full PackedStructStream field decoding | The full bit-packing rules are now known (see [Maps / zones](formats/zones.md#bit-packed-encoding-packedstructstream)). The `.Bin` readers still decode only the string-reference list. Numeric and colour fields are skipped or found by a heuristic bit scanner ([`extract_costume_colors`](../core/characters.py)). The `count` code mapping `{1→2, 3→3, 5→4}` is empirical. |
+| 🟡 | Robust Playercostume part parsing | Parts, materials and CTEXs are inferred from **string order**. Edge cases already need special handling: CTEX names that collide with CGEO names, buckets for ship materials, L/R mirroring. Structured decoding would remove these. |
+| 🟢 | Localization | Only `Clientmessagesenglish.Bin` is read. Other languages' message bins could provide localized display names. |
+| 🟢 | Unused sections | `Depen1` / `Extra1` sections and the CrypticS file header are skipped without being interpreted. |
+
+## Props, Prefabs & Maps
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Objlib non-mesh content | Lights, FX emitters, sound emitters, volumes, spawn points and probes are dropped (`is_collision_or_helper_name`). Lights in particular could become Blender lights. |
+| 🟡 | Optional collision import | Collision proxies are always filtered by name. Offer to import them into a hidden collection, which is useful for level-design references. |
+| 🟡 | Objlib tags and remaining fields | `tags` is read but unused (`ObjlibGroupDef.tags` is always `""`), and the unknown `u32` and 25-byte block are not decoded. |
+| 🟢 | Lift instance limits | Tree expansion stops at depth 20 and 3,000 mesh instances. Large prefabs may be truncated silently. Warn the user, or make the limits configurable. |
+| ✅ | ~~Map / zone import~~ | Done (static models + lights): the **Maps** browser mode imports binned zones from `bin/geobin/maps/`. See [Maps / zones](formats/zones.md). |
+| 🟡 | Terrain | 244 zones have terrain: `terrain_default_models_<lod>.hogg` holds `x<i>_z<j>.mset` tiles (256 ft). The "Terrain Tile Occlusion" sub-model parses; the main "Terrain Tile" vertex stream does not decode with the current `.mset` reader (probably packed heightfield vertices). Texturing comes from `terrain_default_atlases_*.hogg` (`.atl`, `.color`). `TerrainAtlas*` parse tables exist in the client. |
+| ✅ | ~~Zone FX, sounds, volumes, interactables~~ | Done: volumes become box / sphere empties sorted by type, interactables become empties with the entries they own parented to them, and FX / sound emitters become markers. Each kind has its own collection. See [Maps / zones](formats/zones.md#collection-layout-in-blender). |
+| 🟡 | Zone animated entries | `animation_entries` (`WorldAnimationProperties`: sway, rotation, scale and translation loops) are decoded but only counted. Models and lights link to them by `animation_entry_id`. They could drive Blender drivers or keyframed loops. |
+| 🟢 | Interaction details | The `InteractionClass` bits are not understood, `DisplayNameMsg` keys are not looked up in `Clientmessagesenglish.Bin`, and `interaction_costumes_parsed` parts are not imported (in Earth Spacedock they repeat owned models). |
+| 🟢 | Volume visuals | Volumes import as empties. Wire meshes coloured by type, or water materials on `Water` boxes, would be easier to read. Camera, sound, indoor and footstep volume properties are stored but not used. |
+| 🟡 | Spline models and vertex lighting | `spline_entries` are placed undeformed (`SplineParamsParsed` not applied). Baked `lod_vertex_light_colors` and vertex paint colours are ignored. |
+| 🟢 | Light calibration | Light energy is heuristic, and the "shine along local −Y" direction is inferred, not proven. 2,000+ lights on big maps make Cycles slow, so an option to keep only key lights would help. |
+| 🟢 | Zone display names | Zones are listed by folder name. `Zonemaps_Client.Bin` probably maps them to display names. |
+| 🟢 | Zone schema drift | `core/world_schema.py` is generated from the client. Compare `WorldStreamingInfo.wc_core_crc` with the value seen when generating, and warn when the game was patched. |
+| 🟢 | UGC (Foundry) content | `Encounters/UGC/…` scopes are excluded on purpose. They could be offered behind a filter. |
+
+## Ships
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Registry text, ship names and fleet logos | Decal parts (`idname`, `idnumber`, `fleetlogo`) are off by default and import as bare geometry. The engine fills them at runtime, so generating the text would be new work. |
+| 🟡 | Hardpoints and FX locators | Weapon, warp, impulse and shield FX attach points (mountpoints or bones) could be imported as empties for rendering work. |
+| 🟢 | Kit slot inference | `_infer_kit_slot` and `_SLOT_TOKEN_RE` sort kit parts into slot sub-collections by filename tokens. Ships with unusual names land in generic slots. |
+
+## Characters
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Costume body morphs and bone scaling | Body slider values are not decoded or applied, so characters import at the default build. |
+| 🟡 | Costume FX | `/costume_fx/` costumes are skipped, and particle or glow FX on costumes are not represented. |
+| 🟢 | Validate colour quad alignment | Colours are applied only when the quad count matches the CGEO slot or part count. Otherwise colours are silently dropped. |
+
+## Archives (HOGG)
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Smarter install discovery | `autodetect_piggs_dir` checks four hard-coded paths. Add Steam `libraryfolders.vdf` parsing, the Arc / Cryptic launcher registry keys, and `Playtest` / `Tribble` shards. |
+| 🟢 | Persist the VFS index | Startup opens and indexes every `.hogg` and rebuilds the catalogs (14k+ costumes). Cache the indices on disk, keyed by archive size and mtime. |
+| 🟢 | Operation journal and header data | The operation journal is skipped, and per-file `header_data`, `flags` and `checksum` are unused. Not needed for reading today, but checksums would help diagnose corrupted installs. |
+| 🟢 | Support HOGG versions below 10 | They are rejected. Only needed for old or archived installs. |
+
+## Export / Round-trip (deferred, out of scope for now)
+
+| | Item | Notes |
+|---|---|---|
+| 🟢 | Export to `.mset` / `.wtex` / `.skel` / `.atrk` | The addon is import-only. Writing formats (and repacking `.hogg`) is deferred. It would need the unknown fields above, and has terms-of-service implications for modifying a live online game. |
+| 🟢 | Export helpers for other tools | Example: one-click glTF/FBX export presets that keep STO material channels. |
+
+## Tooling, Testing & Packaging
+
+| | Item | Notes |
+|---|---|---|
+| 🟡 | Synthetic test fixtures | Most tests are skipped unless a local STO install is detected (`autodetect_piggs_dir`). Small hand-built `.hogg`, `.mset`, `.skel`, `.atrk` and `.crn` fixtures, holding no game data, would let CI exercise the parsers. |
+| 🟡 | CI | The project is now a local git repository (no remote yet). Still to do: push to a remote, CI running `pytest`, and an automated extension build into `dist/`. |
+| 🟢 | Error reporting | Many loaders swallow exceptions and fall back to empty data (`except Exception: pass`). Surface a summary in the UI or the log so users can tell why a ship or character is incomplete. |
+| 🟢 | Format test vectors | Add small golden files (bytes → expected decoded values) to the format docs, to back the descriptions on the format pages. |

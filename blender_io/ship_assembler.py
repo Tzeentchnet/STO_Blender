@@ -1,0 +1,475 @@
+"""High-level importer, assembled Retail Ship importer, and multi-part STO Ship Kit assembler."""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from ..core.hogg import StoVfs
+from ..core.materials import StoMaterialResolver
+from ..core.modelheaders import StoModelHeaders
+from ..core.mset import MsetFile, MsetModel, parse_mset_bytes
+from ..core.ships import RetailShipEntry, StoShipCatalog, _skel_path_priority, classify_ship_part_kind
+from ..core.skel import apply_mountpoint_overrides, parse_skel_bytes
+from .anim_builder import import_animations_for_armature
+from .armature_builder import (
+    attach_armature_modifier,
+    bind_rigid_mesh_to_bone,
+    build_blender_armature,
+    compute_skel_world_matrices,
+)
+from .material_builder import resolve_and_build_materials
+from .mesh_builder import create_mesh_object
+
+_SUB_LOD_SUFFIX_RE = re.compile(r"_l[1-4]$", re.IGNORECASE)
+_SLOT_TOKEN_RE = re.compile(
+    r"_(saucer[a-z]*winpods|hullwinpods|missionpodwinpods|saucer[a-z]*|hull|nacelle[a-z]*|stanchion[a-z]*|missionpod|pylon[a-z]*|winpods|bridge|neck|deflector)",
+    re.IGNORECASE,
+)
+
+
+def _filter_mset_models(
+    models: List[MsetModel],
+    *,
+    lod_index: int = 0,
+    target_model_name: Optional[str] = None,
+    skip_hidden: bool = True,
+    skip_sub_lods: bool = True,
+) -> List[MsetModel]:
+    if not models:
+        return []
+
+    if target_model_name:
+        low_target = target_model_name.strip().lower()
+        exact = [m for m in models if m.name.strip().lower() == low_target]
+        if exact:
+            return exact
+
+    filtered = list(models)
+    if skip_hidden:
+        non_hidden = [m for m in filtered if not m.name.lower().endswith("_hidden")]
+        if non_hidden:
+            filtered = non_hidden
+
+    if skip_sub_lods and lod_index == 0:
+        base_models = [m for m in filtered if not _SUB_LOD_SUFFIX_RE.search(m.name)]
+        if base_models:
+            filtered = base_models
+
+    return filtered
+
+
+def import_mset_from_vfs(
+    vfs: StoVfs,
+    resolver: StoMaterialResolver,
+    vfs_path: str,
+    *,
+    collection=None,
+    lod_index: int = 0,
+    scale: float = 0.3048,
+    import_materials: bool = True,
+    import_normals: bool = True,
+    import_uvs: bool = True,
+    import_vertex_colors: bool = True,
+    import_weights: bool = True,
+    prefer_htex: bool = True,
+    pack_textures: bool = True,
+    crunch_exe: Optional[str] = None,
+    tex_cache: Optional[Dict[object, object]] = None,
+    skip_hidden: bool = True,
+    target_model_name: Optional[str] = None,
+    material_override: str = "",
+    skip_sub_lods: bool = True,
+    bone_names: Optional[List[str]] = None,
+    model_headers: Optional[StoModelHeaders] = None,
+    skel_bone_lookup: Optional[Dict[str, str]] = None,
+    fallback_bone: Optional[str] = None,
+    preferred_ctexs: Sequence[str] = (),
+    tint_colors: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    skin_color: Optional[Tuple[int, int, int, int]] = None,
+) -> List[object]:
+    """Import an .mset from StoVfs into Blender objects."""
+    raw = vfs.read_bytes(vfs_path)
+    mset: MsetFile = parse_mset_bytes(raw, convert_coords=True, max_lod=lod_index)
+    model_stem = os.path.basename(vfs_path).rsplit(".", 1)[0]
+    if model_headers is None and import_weights:
+        model_headers = StoModelHeaders(vfs)
+
+    selected_models = _filter_mset_models(
+        mset.models,
+        lod_index=lod_index,
+        target_model_name=target_model_name,
+        skip_hidden=skip_hidden,
+        skip_sub_lods=skip_sub_lods,
+    )
+
+    created: List[object] = []
+    for mod in selected_models:
+        if not mod.lods:
+            continue
+        lod = mod.lods[min(lod_index, len(mod.lods) - 1)]
+        mat_map = None
+        if import_materials and lod.materials:
+            mat_map = resolve_and_build_materials(
+                lod.materials,
+                resolver,
+                vfs,
+                model_stem=model_stem,
+                model_name=mod.name or model_stem,
+                material_override=material_override,
+                prefer_htex=prefer_htex,
+                pack_textures=pack_textures,
+                crunch_exe=crunch_exe,
+                tex_cache=tex_cache,
+                preferred_ctexs=preferred_ctexs,
+                tint_colors=tint_colors,
+                skin_color=skin_color,
+            )
+
+        mod_bone_names = bone_names
+        if mod_bone_names is None and import_weights and model_headers is not None:
+            mod_bone_names = model_headers.get_bone_names(mod.name or model_stem, model_stem)
+
+        obj = create_mesh_object(
+            lod,
+            mod.name or model_stem,
+            collection=collection,
+            scale=scale,
+            import_normals=import_normals,
+            import_uvs=import_uvs,
+            import_vertex_colors=import_vertex_colors,
+            import_weights=import_weights,
+            material_map=mat_map,
+            bone_names=mod_bone_names,
+            skel_bone_lookup=skel_bone_lookup,
+            fallback_bone=fallback_bone,
+        )
+        created.append(obj)
+    return created
+
+
+def import_retail_ship(
+    vfs: StoVfs,
+    resolver: StoMaterialResolver,
+    catalog: StoShipCatalog,
+    entry: RetailShipEntry,
+    *,
+    model_headers: Optional[StoModelHeaders] = None,
+    include_winpods: bool = True,
+    include_decals: bool = False,
+    import_skeleton: bool = True,
+    import_animations: bool = True,
+    lod_index: int = 0,
+    scale: float = 0.3048,
+    import_materials: bool = True,
+    import_normals: bool = True,
+    import_uvs: bool = True,
+    import_vertex_colors: bool = True,
+    import_weights: bool = True,
+    prefer_htex: bool = True,
+    pack_textures: bool = True,
+    crunch_exe: Optional[str] = None,
+) -> tuple[object, List[object]]:
+    """Import an assembled STO retail ship with exact parts, materials, skeleton, and animations."""
+    import bpy
+
+    parts, skel_path = catalog.resolve_retail_ship_parts(entry)
+    if not parts:
+        raise FileNotFoundError(f"No ship geometry parts found for '{entry.display_name}' ({entry.costume_id})")
+
+    if model_headers is None:
+        model_headers = StoModelHeaders(vfs)
+
+    clean_name = re.sub(r"[^A-Za-z0-9_.\- ()]+", "_", entry.display_name).strip()
+    col = bpy.data.collections.new(name=f"STO_{clean_name}"[:63])
+    bpy.context.scene.collection.children.link(col)
+
+    skel_data = None
+    arm_obj = None
+    skel_world_mats: Dict[str, object] = {}
+    skel_bone_lookup: Dict[str, str] = {}
+    if import_skeleton and skel_path:
+        skel_data = parse_skel_bytes(vfs.read_bytes(skel_path))
+        skel_bone_names = [b.name for b in skel_data.bones]
+        part_bones: List[str] = []
+        part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+        skinned_bones: set[str] = set()
+        for part in parts:
+            if part.part_kind != "hull":
+                continue
+            pbone = model_headers.resolve_skeleton_bone(part.bone, skel_bone_names)
+            if not pbone:
+                continue
+            pbone_l = pbone.lower()
+            part_bones.append(pbone_l)
+            mset_stem = os.path.basename(part.mset_path).rsplit(".", 1)[0]
+            mod_name = part.model_name or mset_stem
+            mps = model_headers.get_mountpoints(mod_name, mset_stem)
+            if mps:
+                part_mountpoints[pbone_l] = mps
+            sb = model_headers.get_bone_names(mod_name, mset_stem)
+            if sb and len(sb) > 1:
+                skinned_bones.update(bn.lower() for bn in sb[1:])
+        if part_mountpoints:
+            skel_data = apply_mountpoint_overrides(
+                skel_data,
+                part_mountpoints,
+                part_bones=part_bones,
+                skinned_bones=skinned_bones,
+            )
+
+        arm_obj = build_blender_armature(
+            skel_data,
+            os.path.basename(skel_path).rsplit(".", 1)[0],
+            collection=col,
+            scale=scale,
+            skel_path=skel_path,
+        )
+        skel_world_mats = compute_skel_world_matrices(skel_data, scale=scale)
+        skel_bone_lookup = {b.name.lower(): b.name for b in skel_data.bones}
+
+    tex_cache: Dict[object, object] = {}
+    all_objs: List[object] = []
+
+    for part in parts:
+        if part.part_kind == "winpod" and not include_winpods:
+            continue
+        if part.part_kind == "decal" and not include_decals:
+            continue
+        part_bone_name = None
+        rest_mat = None
+        if arm_obj is not None:
+            part_bone_name = model_headers.resolve_skeleton_bone(part.bone, skel_bone_lookup.values())
+            rest_mat = skel_world_mats.get(part_bone_name.lower()) if part_bone_name else None
+        objs = import_mset_from_vfs(
+            vfs,
+            resolver,
+            part.mset_path,
+            collection=col,
+            lod_index=lod_index,
+            scale=scale,
+            import_materials=import_materials,
+            import_normals=import_normals,
+            import_uvs=import_uvs,
+            import_vertex_colors=import_vertex_colors,
+            import_weights=import_weights,
+            prefer_htex=prefer_htex,
+            pack_textures=pack_textures,
+            crunch_exe=crunch_exe,
+            tex_cache=tex_cache,
+            skip_hidden=True,
+            target_model_name=part.model_name or None,
+            material_override=part.material_name,
+            model_headers=model_headers,
+            skel_bone_lookup=skel_bone_lookup or None,
+            fallback_bone=part_bone_name or "Hull",
+        )
+        if arm_obj is not None and objs:
+            for obj in objs:
+                if getattr(obj, "vertex_groups", None) and len(obj.vertex_groups) > 0:
+                    attach_armature_modifier(obj, arm_obj, rest_matrix=rest_mat)
+                else:
+                    bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
+        all_objs.extend(objs)
+
+    if arm_obj is not None and import_animations and skel_path:
+        import_animations_for_armature(vfs, arm_obj, skel_data, skel_path, scale=scale)
+
+    return col, all_objs
+
+
+def _infer_kit_slot(part_path: str, resolver: StoMaterialResolver) -> str:
+    stem = os.path.basename(part_path).rsplit(".", 1)[0]
+    resolver.ensure_loaded()
+    cgeo = resolver._find_cgeo(stem, stem)
+    if cgeo is not None and cgeo.bone:
+        bone = cgeo.bone
+        if "_" in bone:
+            return bone.split("_", 1)[1].title()
+        return bone.title()
+    m = _SLOT_TOKEN_RE.search(stem)
+    if m:
+        return m.group(1).title()
+    return "Other"
+
+
+def assemble_ship_kit(
+    vfs: StoVfs,
+    resolver: StoMaterialResolver,
+    ship_prefix: str,
+    *,
+    catalog: Optional[StoShipCatalog] = None,
+    model_headers: Optional[StoModelHeaders] = None,
+    include_decals: bool = False,
+    import_skeleton: bool = True,
+    import_animations: bool = True,
+    hide_alternate_variants: bool = True,
+    lod_index: int = 0,
+    scale: float = 0.3048,
+    import_materials: bool = True,
+    import_normals: bool = True,
+    import_uvs: bool = True,
+    import_vertex_colors: bool = True,
+    import_weights: bool = True,
+    prefer_htex: bool = True,
+    pack_textures: bool = True,
+    crunch_exe: Optional[str] = None,
+) -> tuple[object, List[object]]:
+    """Find all .mset parts matching `ship_prefix`, organize into slot collections, and attach skeleton."""
+    import bpy
+
+    if model_headers is None:
+        model_headers = StoModelHeaders(vfs)
+
+    parts: List[str] = []
+    kit_skeleton = ""
+    if catalog is not None:
+        kit = catalog.get_ship_kit(ship_prefix)
+        if kit is not None:
+            kit_skeleton = kit.skeleton_name
+            for p in kit.mset_paths:
+                low = p.lower()
+                if not include_decals and any(tag in low for tag in ("idname", "idnumber", "decal", "fleetlogo")):
+                    continue
+                parts.append(p)
+
+    if not parts:
+        parts = vfs.find_ship_parts(ship_prefix, include_decals=include_decals)
+    if not parts:
+        raise FileNotFoundError(f"No ship .mset parts matched prefix: {ship_prefix}")
+
+    root_col = bpy.data.collections.new(name=f"STO_Kit_{ship_prefix}"[:63])
+    bpy.context.scene.collection.children.link(root_col)
+
+    skel_match = None
+    skel_data = None
+    arm_obj = None
+    skel_world_mats: Dict[str, object] = {}
+    skel_bone_lookup: Dict[str, str] = {}
+    if import_skeleton:
+        if catalog is not None and kit_skeleton:
+            skel_match = catalog.resolve_skeleton_path(kit_skeleton, fallback_code=ship_prefix)
+        if skel_match is None:
+            q = ship_prefix.lower()
+            tokens = [t for t in q.replace("geo_", "").split("_") if t]
+            best_score = -10**9
+            for sk in vfs.skel_paths:
+                low_sk = sk.lower()
+                if q in low_sk or (len(tokens) >= 2 and tokens[-1] in low_sk and "ship" in low_sk):
+                    sc = _skel_path_priority(sk)
+                    if skel_match is None or sc > best_score:
+                        skel_match = sk
+                        best_score = sc
+        if skel_match:
+            skel_data = parse_skel_bytes(vfs.read_bytes(skel_match))
+            skel_bone_names = [b.name for b in skel_data.bones]
+            part_bones: List[str] = []
+            part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+            skinned_bones: set[str] = set()
+            seen_slots: set[str] = set()
+            for part_path in parts:
+                slot = _infer_kit_slot(part_path, resolver)
+                if slot in seen_slots:
+                    continue
+                seen_slots.add(slot)
+                stem = os.path.basename(part_path).rsplit(".", 1)[0]
+                cgeo = resolver._find_cgeo(stem, stem)
+                raw_bone = cgeo.bone if (cgeo is not None and cgeo.bone) else slot
+                if classify_ship_part_kind(cgeo.name if cgeo is not None else stem, raw_bone, part_path) != "hull":
+                    continue
+                pbone = model_headers.resolve_skeleton_bone(raw_bone, skel_bone_names)
+                if not pbone:
+                    continue
+                pbone_l = pbone.lower()
+                part_bones.append(pbone_l)
+                mod_name = cgeo.model_name if (cgeo is not None and cgeo.model_name) else stem
+                mps = model_headers.get_mountpoints(mod_name, stem)
+                if mps:
+                    part_mountpoints[pbone_l] = mps
+                sb = model_headers.get_bone_names(mod_name, stem)
+                if sb and len(sb) > 1:
+                    skinned_bones.update(bn.lower() for bn in sb[1:])
+            if part_mountpoints:
+                skel_data = apply_mountpoint_overrides(
+                    skel_data,
+                    part_mountpoints,
+                    part_bones=part_bones,
+                    skinned_bones=skinned_bones,
+                )
+
+            arm_obj = build_blender_armature(
+                skel_data,
+                os.path.basename(skel_match).rsplit(".", 1)[0],
+                collection=root_col,
+                scale=scale,
+                skel_path=skel_match,
+            )
+            skel_world_mats = compute_skel_world_matrices(skel_data, scale=scale)
+            skel_bone_lookup = {b.name.lower(): b.name for b in skel_data.bones}
+
+    slot_cols: Dict[str, object] = {}
+    slot_counts: Dict[str, int] = {}
+    tex_cache: Dict[object, object] = {}
+    all_objs: List[object] = []
+
+    for part_path in parts:
+        slot = _infer_kit_slot(part_path, resolver)
+        sub_col = slot_cols.get(slot)
+        if sub_col is None:
+            sub_col = bpy.data.collections.new(name=f"{ship_prefix}_{slot}"[:63])
+            root_col.children.link(sub_col)
+            slot_cols[slot] = sub_col
+            slot_counts[slot] = 0
+
+        variant_idx = slot_counts[slot]
+        part_bone_name = None
+        rest_mat = None
+        if arm_obj is not None:
+            stem = os.path.basename(part_path).rsplit(".", 1)[0]
+            cgeo = resolver._find_cgeo(stem, stem)
+            raw_bone = cgeo.bone if (cgeo is not None and cgeo.bone) else slot
+            part_bone_name = model_headers.resolve_skeleton_bone(raw_bone, skel_bone_lookup.values())
+            rest_mat = skel_world_mats.get(part_bone_name.lower()) if part_bone_name else None
+        objs = import_mset_from_vfs(
+            vfs,
+            resolver,
+            part_path,
+            collection=sub_col,
+            lod_index=lod_index,
+            scale=scale,
+            import_materials=import_materials,
+            import_normals=import_normals,
+            import_uvs=import_uvs,
+            import_vertex_colors=import_vertex_colors,
+            import_weights=import_weights,
+            prefer_htex=prefer_htex,
+            pack_textures=pack_textures,
+            crunch_exe=crunch_exe,
+            tex_cache=tex_cache,
+            skip_hidden=True,
+            model_headers=model_headers,
+            skel_bone_lookup=skel_bone_lookup or None,
+            fallback_bone=part_bone_name or "Hull",
+        )
+        if objs:
+            slot_counts[slot] += 1
+            if arm_obj is not None:
+                for obj in objs:
+                    if getattr(obj, "vertex_groups", None) and len(obj.vertex_groups) > 0:
+                        attach_armature_modifier(obj, arm_obj, rest_matrix=rest_mat)
+                    else:
+                        bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
+            if hide_alternate_variants and variant_idx > 0:
+                for obj in objs:
+                    try:
+                        obj.hide_viewport = True
+                        obj.hide_render = True
+                    except AttributeError:
+                        pass
+            all_objs.extend(objs)
+
+    if arm_obj is not None and import_animations and skel_match:
+        import_animations_for_armature(vfs, arm_obj, skel_data, skel_match, scale=scale)
+
+    return root_col, all_objs

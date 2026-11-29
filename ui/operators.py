@@ -1,0 +1,894 @@
+"""Blender operators for browsing and importing STO assets from .hogg archives and files."""
+
+from __future__ import annotations
+
+import os
+from typing import Dict
+
+import bpy
+from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
+from bpy.types import Operator
+from bpy_extras.io_utils import ImportHelper
+
+from ..blender_io.anim_builder import build_blender_action
+from ..blender_io.armature_builder import build_blender_armature
+from ..blender_io.character_assembler import import_character
+from ..blender_io.mesh_builder import create_mesh_object
+from ..blender_io.prop_assembler import import_prop
+from ..blender_io.ship_assembler import assemble_ship_kit, import_mset_from_vfs, import_retail_ship
+from ..blender_io.texture_loader import create_blender_image, load_vfs_texture
+from ..blender_io.zone_assembler import import_zone
+from ..core.atrk import AtrkCompressedError, parse_atrk_bytes, parse_atrk_file
+from ..core.hogg import autodetect_piggs_dir
+from ..core.mset import parse_mset_file
+from ..core.skel import parse_skel_file
+from ..core.wtex import decode_texture_file
+from .preferences import (
+    get_addon_prefs,
+    get_character_catalog,
+    get_model_headers,
+    get_prop_catalog,
+    get_resolver,
+    get_ship_catalog,
+    get_vfs,
+    get_zone_catalog,
+)
+
+
+def _find_target_armature(context):
+    obj = getattr(context, "active_object", None)
+    if obj is not None:
+        if getattr(obj, "type", None) == "ARMATURE":
+            return obj
+        parent = getattr(obj, "parent", None)
+        if parent is not None and getattr(parent, "type", None) == "ARMATURE":
+            return parent
+    return None
+
+
+def sync_browser_list(context) -> None:
+    """Populate scene.sto_browser_items from the active VFS mode, category, and search filter."""
+    scene = context.scene
+    props = scene.sto_importer
+    vfs = get_vfs()
+    items = scene.sto_browser_items
+    items.clear()
+    if vfs is None:
+        scene.sto_browser_index = -1
+        return
+
+    q = props.search_query.strip().lower()
+    limit = 500
+
+    if props.browser_mode == "RETAIL_SHIPS":
+        catalog = get_ship_catalog()
+        if catalog is not None:
+            ships = catalog.search_retail_ships(
+                query=q,
+                include_npc=props.include_npc_ships,
+                only_animated=props.only_animated_ships,
+                limit=limit,
+            )
+            for ship in ships:
+                entry = items.add()
+                entry.name = ship.display_name
+                entry.vfs_path = ship.costume_id
+                entry.anim_count = ship.anim_count
+                sub = f"{ship.faction} • {ship.class_name}" if ship.class_name else ship.faction
+                if ship.anim_count > 0:
+                    sub = f"{sub} • {ship.anim_count} anim{'s' if ship.anim_count != 1 else ''}"
+                entry.subtitle = sub
+    elif props.browser_mode == "SHIP_KIT":
+        catalog = get_ship_catalog()
+        if catalog is not None:
+            kits = catalog.search_ship_kits(
+                query=q,
+                only_animated=props.only_animated_ships,
+                limit=limit,
+            )
+            for kit in kits:
+                entry = items.add()
+                entry.name = f"{kit.display_name} ({kit.part_count} parts)"
+                entry.vfs_path = kit.prefix
+                entry.anim_count = kit.anim_count
+                sub = kit.skeleton_name or kit.species_id or kit.prefix
+                if kit.anim_count > 0:
+                    sub = f"{sub} • {kit.anim_count} anim{'s' if kit.anim_count != 1 else ''}"
+                entry.subtitle = sub
+    elif props.browser_mode == "CHARACTERS":
+        catalog = get_character_catalog()
+        if catalog is not None:
+            chars = catalog.search_characters(
+                query=q,
+                category=props.character_category,
+                include_overlays=(props.character_category == "OUTFITS" or props.include_character_overlays),
+                include_test=props.include_test_characters,
+                only_animated=props.only_animated_characters,
+                limit=limit,
+            )
+            for ch in chars:
+                entry = items.add()
+                entry.name = ch.display_name
+                entry.vfs_path = ch.costume_id
+                entry.anim_count = ch.anim_count
+                sub = f"{ch.category} • {ch.costume_skeleton}" if ch.costume_skeleton else ch.category
+                if ch.anim_count > 0:
+                    sub = f"{sub} • {ch.anim_count} anim{'s' if ch.anim_count != 1 else ''}"
+                entry.subtitle = sub
+    elif props.browser_mode == "PROPS":
+        catalog = get_prop_catalog()
+        if catalog is not None:
+            props_list = catalog.search_props(
+                query=q,
+                category=props.prop_category,
+                only_animated=props.only_animated_props,
+                limit=limit,
+            )
+            for pr in props_list:
+                entry = items.add()
+                if pr.mesh_count > 1:
+                    entry.name = f"{pr.display_name} ({pr.mesh_count} meshes)"
+                else:
+                    entry.name = pr.display_name
+                entry.vfs_path = pr.prop_id
+                entry.anim_count = pr.anim_count
+                sub = f"{pr.category} • {pr.source}"
+                if pr.scope:
+                    sub = f"{sub} • {pr.scope}"
+                if pr.anim_count > 0:
+                    sub = f"{sub} • {pr.anim_count} anim{'s' if pr.anim_count != 1 else ''}"
+                entry.subtitle = sub
+    elif props.browser_mode == "MAPS":
+        catalog = get_zone_catalog()
+        if catalog is not None:
+            for zone in catalog.search_zones(query=q, category=props.zone_category, limit=limit):
+                entry = items.add()
+                entry.name = zone.display_name
+                entry.vfs_path = zone.path
+                layers = ", ".join(zone.layers[:4]) + (" …" if len(zone.layers) > 4 else "")
+                entry.subtitle = f"{zone.entries_size / 1e6:.1f} MB • layers: {layers}"
+    elif props.browser_mode == "MODELS":
+        paths = vfs.search_msets(query=q, category=props.model_category, limit=limit)
+        for p in paths:
+            entry = items.add()
+            entry.vfs_path = p
+            entry.name = os.path.basename(p)
+            entry.subtitle = p
+    elif props.browser_mode == "TEXTURES":
+        count = 0
+        for p in vfs.texture_paths:
+            if q and q not in p.lower():
+                continue
+            entry = items.add()
+            entry.vfs_path = p
+            entry.name = os.path.basename(p)
+            entry.subtitle = p
+            count += 1
+            if count >= limit:
+                break
+    elif props.browser_mode == "SKELETONS":
+        count = 0
+        for p in vfs.skel_paths:
+            if q and q not in p.lower():
+                continue
+            entry = items.add()
+            entry.vfs_path = p
+            entry.name = os.path.basename(p)
+            entry.subtitle = p
+            count += 1
+            if count >= limit:
+                break
+    elif props.browser_mode == "ANIMATIONS":
+        paths = vfs.search_atrks(query=q, limit=limit)
+        for p in paths:
+            entry = items.add()
+            entry.vfs_path = p
+            entry.name = os.path.basename(p)
+            entry.subtitle = p
+
+    scene.sto_browser_index = 0 if len(items) > 0 else -1
+    if props.browser_mode == "SHIP_KIT" and len(items) > 0:
+        props.ship_prefix = items[0].vfs_path
+
+
+class STO_OT_autodetect_piggs(Operator):
+    bl_idname = "sto.autodetect_piggs"
+    bl_label = "Auto-Detect STO Piggs"
+    bl_description = "Locate Star Trek Online's Live\\piggs directory automatically"
+
+    def execute(self, context):
+        found = autodetect_piggs_dir()
+        if not found:
+            self.report({"WARNING"}, "Could not auto-detect STO Live\\piggs directory")
+            return {"CANCELLED"}
+        prefs = get_addon_prefs(context)
+        if prefs:
+            prefs.piggs_dir = found
+        get_vfs(piggs_dir=found, force_reload=True)
+        sync_browser_list(context)
+        self.report({"INFO"}, f"Detected STO piggs: {found}")
+        return {"FINISHED"}
+
+
+class STO_OT_refresh_index(Operator):
+    bl_idname = "sto.refresh_index"
+    bl_label = "Refresh Archive Index"
+    bl_description = "Scan all .hogg archives in the configured STO piggs directory"
+
+    def execute(self, context):
+        vfs = get_vfs(force_reload=True)
+        if vfs is None:
+            self.report({"ERROR"}, "Invalid STO piggs directory. Check Add-on Preferences.")
+            return {"CANCELLED"}
+        sync_browser_list(context)
+        self.report(
+            {"INFO"},
+            f"Indexed {len(vfs.mset_paths):,} models, {len(vfs.texture_paths):,} textures, "
+            f"{len(vfs.skel_paths):,} skeletons, {len(vfs.atrk_paths):,} animations",
+        )
+        return {"FINISHED"}
+
+
+class STO_OT_import_mset_vfs(Operator):
+    bl_idname = "sto.import_mset_vfs"
+    bl_label = "Import Selected Model"
+    bl_description = "Import the selected .mset model from STO archives"
+    bl_options = {"REGISTER", "UNDO"}
+
+    vfs_path: StringProperty(name="VFS Path", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        resolver = get_resolver()
+        if vfs is None or resolver is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        path = self.vfs_path
+        if not path:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                path = items[idx].vfs_path
+        if not path:
+            self.report({"WARNING"}, "No .mset selected")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+
+        objs = import_mset_from_vfs(
+            vfs,
+            resolver,
+            path,
+            lod_index=props.lod_index,
+            scale=props.import_scale,
+            import_materials=props.import_materials,
+            import_normals=props.import_normals,
+            import_uvs=props.import_uvs,
+            import_vertex_colors=props.import_vertex_colors,
+            import_weights=props.import_weights,
+            prefer_htex=props.prefer_htex,
+            pack_textures=props.pack_textures,
+            crunch_exe=crunch_exe or None,
+            skip_hidden=props.skip_hidden_meshes,
+            model_headers=get_model_headers(),
+        )
+        self.report({"INFO"}, f"Imported {len(objs)} mesh object(s) from {os.path.basename(path)}")
+        return {"FINISHED"}
+
+
+class STO_OT_import_retail_ship(Operator):
+    bl_idname = "sto.import_retail_ship"
+    bl_label = "Import Assembled Ship"
+    bl_description = "Import an assembled retail/NPC starship with exact parts, materials, and skeleton"
+    bl_options = {"REGISTER", "UNDO"}
+
+    costume_id: StringProperty(name="Costume ID", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        resolver = get_resolver()
+        catalog = get_ship_catalog()
+        if vfs is None or resolver is None or catalog is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        cid = self.costume_id.strip()
+        if not cid:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                cid = items[idx].vfs_path.strip()
+        if not cid:
+            self.report({"WARNING"}, "No ship selected")
+            return {"CANCELLED"}
+
+        entry = catalog.get_retail_ship(cid)
+        if entry is None:
+            self.report({"WARNING"}, f"Ship preset '{cid}' not found")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+
+        try:
+            col, objs = import_retail_ship(
+                vfs,
+                resolver,
+                catalog,
+                entry,
+                model_headers=get_model_headers(),
+                include_winpods=props.include_winpods,
+                include_decals=props.include_decals,
+                import_skeleton=props.import_skeleton,
+                import_animations=props.import_animations,
+                lod_index=props.lod_index,
+                scale=props.import_scale,
+                import_materials=props.import_materials,
+                import_normals=props.import_normals,
+                import_uvs=props.import_uvs,
+                import_vertex_colors=props.import_vertex_colors,
+                import_weights=props.import_weights,
+                prefer_htex=props.prefer_htex,
+                pack_textures=props.pack_textures,
+                crunch_exe=crunch_exe or None,
+            )
+        except FileNotFoundError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'")
+        return {"FINISHED"}
+
+
+class STO_OT_import_ship_kit(Operator):
+    bl_idname = "sto.import_ship_kit"
+    bl_label = "Assemble Ship Kit"
+    bl_description = "Find and import all hull/saucer/nacelle .mset parts matching a ship kit prefix"
+    bl_options = {"REGISTER", "UNDO"}
+
+    ship_prefix: StringProperty(name="Ship Prefix", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        resolver = get_resolver()
+        catalog = get_ship_catalog()
+        if vfs is None or resolver is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+
+        prefix = self.ship_prefix.strip() or props.ship_prefix.strip()
+        if not prefix and props.browser_mode == "SHIP_KIT":
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                prefix = items[idx].vfs_path.strip()
+        if not prefix:
+            self.report({"WARNING"}, "No ship kit selected or prefix specified")
+            return {"CANCELLED"}
+
+        try:
+            col, objs = assemble_ship_kit(
+                vfs,
+                resolver,
+                prefix,
+                catalog=catalog,
+                model_headers=get_model_headers(),
+                include_decals=props.include_decals,
+                import_skeleton=props.import_skeleton,
+                import_animations=props.import_animations,
+                hide_alternate_variants=props.hide_alternate_variants,
+                lod_index=props.lod_index,
+                scale=props.import_scale,
+                import_materials=props.import_materials,
+                import_normals=props.import_normals,
+                import_uvs=props.import_uvs,
+                import_vertex_colors=props.import_vertex_colors,
+                import_weights=props.import_weights,
+                prefer_htex=props.prefer_htex,
+                pack_textures=props.pack_textures,
+                crunch_exe=crunch_exe or None,
+            )
+        except FileNotFoundError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"Assembled {len(objs)} parts into collection '{col.name}'")
+        return {"FINISHED"}
+
+
+class STO_OT_import_character(Operator):
+    bl_idname = "sto.import_character"
+    bl_label = "Import Assembled Character"
+    bl_description = "Import a preassembled STO character/NPC/species with parts, materials, and skeleton"
+    bl_options = {"REGISTER", "UNDO"}
+
+    costume_id: StringProperty(name="Costume ID", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        resolver = get_resolver()
+        catalog = get_character_catalog()
+        if vfs is None or resolver is None or catalog is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        cid = self.costume_id.strip()
+        if not cid:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                cid = items[idx].vfs_path.strip()
+        if not cid:
+            self.report({"WARNING"}, "No character selected")
+            return {"CANCELLED"}
+
+        entry = catalog.get_character(cid)
+        if entry is None:
+            self.report({"WARNING"}, f"Character '{cid}' not found")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+
+        try:
+            col, objs = import_character(
+                vfs,
+                resolver,
+                catalog,
+                entry,
+                model_headers=get_model_headers(),
+                import_skeleton=props.import_skeleton,
+                import_animations=props.import_animations,
+                max_animations=props.max_character_anims,
+                lod_index=props.lod_index,
+                scale=props.import_scale,
+                import_materials=props.import_materials,
+                import_normals=props.import_normals,
+                import_uvs=props.import_uvs,
+                import_vertex_colors=props.import_vertex_colors,
+                import_weights=props.import_weights,
+                prefer_htex=props.prefer_htex,
+                pack_textures=props.pack_textures,
+                crunch_exe=crunch_exe or None,
+                skip_hidden=props.skip_hidden_meshes,
+            )
+        except FileNotFoundError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'")
+        return {"FINISHED"}
+
+
+class STO_OT_import_prop(Operator):
+    bl_idname = "sto.import_prop"
+    bl_label = "Import Prop / Prefab"
+    bl_description = "Import an assembled Object Library prefab, weapon, or animated prop"
+    bl_options = {"REGISTER", "UNDO"}
+
+    prop_id: StringProperty(name="Prop ID", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        resolver = get_resolver()
+        catalog = get_prop_catalog()
+        if vfs is None or resolver is None or catalog is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        pid = self.prop_id.strip()
+        if not pid:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                pid = items[idx].vfs_path.strip()
+        if not pid:
+            self.report({"WARNING"}, "No prop or prefab selected")
+            return {"CANCELLED"}
+
+        entry = catalog.get_prop(pid)
+        if entry is None:
+            self.report({"WARNING"}, f"Prop '{pid}' not found")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+
+        try:
+            col, objs = import_prop(
+                vfs,
+                resolver,
+                catalog,
+                entry,
+                model_headers=get_model_headers(),
+                skip_collision=props.skip_collision_meshes,
+                import_skeleton=props.import_skeleton,
+                import_animations=props.import_animations,
+                max_animations=props.max_character_anims,
+                lod_index=props.lod_index,
+                scale=props.import_scale,
+                import_materials=props.import_materials,
+                import_normals=props.import_normals,
+                import_uvs=props.import_uvs,
+                import_vertex_colors=props.import_vertex_colors,
+                import_weights=props.import_weights,
+                prefer_htex=props.prefer_htex,
+                pack_textures=props.pack_textures,
+                crunch_exe=crunch_exe or None,
+                skip_hidden=props.skip_hidden_meshes,
+            )
+        except FileNotFoundError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"Imported {len(objs)} mesh object(s) into '{col.name}'")
+        return {"FINISHED"}
+
+
+class STO_OT_import_zone(Operator):
+    bl_idname = "sto.import_zone"
+    bl_label = "Import Map / Zone"
+    bl_description = (
+        "Import a map's placed static geometry from its binned world cells, with lights, volumes, "
+        "interactables and FX / sound markers sorted into their own collections"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    zone_path: StringProperty(name="Zone Path", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        resolver = get_resolver()
+        catalog = get_zone_catalog()
+        if vfs is None or resolver is None or catalog is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        path = self.zone_path.strip()
+        if not path:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                path = items[idx].vfs_path.strip()
+        zone = catalog.get_zone(path) if path else None
+        if zone is None:
+            self.report({"WARNING"}, "No map selected" if not path else f"Map '{path}' not found")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+        layers = None if props.zone_layers == "ALL" else [zone.layers[0]]
+
+        wm = context.window_manager
+        wm.progress_begin(0, 100)
+
+        def _progress(done: int, total: int) -> None:
+            wm.progress_update(int(100 * done / max(1, total)))
+
+        try:
+            root, objs, loaded = import_zone(
+                vfs,
+                resolver,
+                catalog,
+                zone,
+                layers=layers,
+                lod_index=props.lod_index,
+                scale=props.import_scale,
+                import_materials=props.import_materials,
+                import_normals=props.import_normals,
+                import_uvs=props.import_uvs,
+                import_vertex_colors=props.import_vertex_colors,
+                prefer_htex=props.prefer_htex,
+                pack_textures=props.pack_textures,
+                crunch_exe=crunch_exe or None,
+                skip_hidden=props.skip_hidden_meshes,
+                import_lights=props.import_zone_lights,
+                import_volumes=props.import_zone_volumes,
+                import_interactables=props.import_zone_interactables,
+                import_fx=props.import_zone_fx,
+                import_sounds=props.import_zone_sounds,
+                hide_technical_volumes=props.hide_technical_volumes,
+                max_placements=props.max_zone_objects,
+                progress=_progress,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            self.report({"ERROR"}, f"Could not read map '{zone.name}': {exc}")
+            return {"CANCELLED"}
+        finally:
+            wm.progress_end()
+
+        for w in loaded.warnings[:5]:
+            print(f"[STO Importer] {zone.name}: {w}")
+        st = loaded.stats
+        extras = [
+            f"{st.get('light_objects', 0):,} lights" if props.import_zone_lights else "",
+            f"{st.get('volume_objects', 0):,} volumes" if props.import_zone_volumes else "",
+            f"{st.get('interactables', 0):,} interactables" if props.import_zone_interactables else "",
+            f"{st.get('fx', 0):,} FX" if props.import_zone_fx else "",
+            f"{st.get('sounds', 0):,} sounds" if props.import_zone_sounds else "",
+        ]
+        msg = f"Imported {len(objs):,} objects ({st.get('unique_meshes', 0):,} unique meshes"
+        msg += "".join(f", {e}" for e in extras if e) + f") into '{root.name}'"
+        if loaded.warnings:
+            msg += f"; {len(loaded.warnings)} warning(s), see console"
+        self.report({"WARNING"} if loaded.warnings else {"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class STO_OT_import_texture_vfs(Operator):
+    bl_idname = "sto.import_texture_vfs"
+    bl_label = "Import Selected Texture"
+    bl_description = "Import the selected .wtex/.htex directly into Blender Images (in-memory)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    vfs_path: StringProperty(name="VFS Path", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        if vfs is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        path = self.vfs_path
+        if not path:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                path = items[idx].vfs_path
+        if not path:
+            self.report({"WARNING"}, "No texture selected")
+            return {"CANCELLED"}
+
+        props = context.scene.sto_importer
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+
+        if props.prefer_htex:
+            path = vfs.resolve_texture_path(path, prefer_htex=True) or path
+
+        low = path.lower()
+        cs = "Non-Color" if any(low.endswith(s) for s in ("_n.wtex", "_n.htex", "_nx.wtex", "_nx.htex", "_s.wtex", "_s.htex", "_l.wtex", "_l.htex")) else "sRGB"
+        img = load_vfs_texture(
+            vfs,
+            path,
+            colorspace=cs,
+            pack_into_blend=props.pack_textures,
+            crunch_exe=crunch_exe or None,
+        )
+        self.report({"INFO"}, f"Loaded image '{img.name}' ({img.size[0]}x{img.size[1]})")
+        return {"FINISHED"}
+
+
+class STO_OT_import_skel_vfs(Operator):
+    bl_idname = "sto.import_skel_vfs"
+    bl_label = "Import Selected Skeleton"
+    bl_description = "Import the selected .skel as a Blender Armature"
+    bl_options = {"REGISTER", "UNDO"}
+
+    vfs_path: StringProperty(name="VFS Path", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        if vfs is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        path = self.vfs_path
+        if not path:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                path = items[idx].vfs_path
+        if not path:
+            self.report({"WARNING"}, "No .skel selected")
+            return {"CANCELLED"}
+
+        from ..core.skel import parse_skel_bytes
+
+        props = context.scene.sto_importer
+        skel = parse_skel_bytes(vfs.read_bytes(path))
+        arm = build_blender_armature(
+            skel,
+            os.path.basename(path).rsplit(".", 1)[0],
+            scale=props.import_scale,
+            skel_path=path,
+        )
+        self.report({"INFO"}, f"Imported Armature '{arm.name}' ({len(skel.bones)} bones)")
+        return {"FINISHED"}
+
+
+class STO_OT_import_atrk_vfs(Operator):
+    bl_idname = "sto.import_atrk_vfs"
+    bl_label = "Import Animation as Action"
+    bl_description = "Import the selected .atrk animation as a Blender Action onto the active Armature"
+    bl_options = {"REGISTER", "UNDO"}
+
+    vfs_path: StringProperty(name="VFS Path", default="")
+
+    def execute(self, context):
+        vfs = get_vfs()
+        if vfs is None:
+            self.report({"ERROR"}, "STO archives are not indexed yet")
+            return {"CANCELLED"}
+
+        arm_obj = _find_target_armature(context)
+        if arm_obj is None:
+            self.report({"WARNING"}, "Select an Armature object (or rigged mesh) to import an Action onto")
+            return {"CANCELLED"}
+
+        path = self.vfs_path
+        if not path:
+            idx = context.scene.sto_browser_index
+            items = context.scene.sto_browser_items
+            if 0 <= idx < len(items):
+                path = items[idx].vfs_path
+        if not path:
+            self.report({"WARNING"}, "No .atrk animation selected")
+            return {"CANCELLED"}
+
+        try:
+            anim = parse_atrk_bytes(vfs.read_bytes(path), source_path=path)
+        except AtrkCompressedError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+
+        scale = float(arm_obj.get("sto_import_scale", context.scene.sto_importer.import_scale))
+        act, _slot = build_blender_action(anim, arm_obj, scale=scale, assign_to_armature=True)
+        try:
+            context.scene.render.fps = 30
+            context.scene.frame_start = 1
+            context.scene.frame_end = max(int(context.scene.frame_end), int(anim.total_frames))
+        except AttributeError:
+            pass
+        self.report({"INFO"}, f"Imported Action '{act.name}' ({anim.total_frames} frames) onto '{arm_obj.name}'")
+        return {"FINISHED"}
+
+
+class STO_OT_import_mset_file(Operator, ImportHelper):
+    bl_idname = "import_mesh.sto_mset"
+    bl_label = "Star Trek Online (.mset)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".mset"
+    filter_glob: StringProperty(default="*.mset", options={"HIDDEN"})
+    scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+    lod_index: IntProperty(name="LOD Index", default=0, min=0, max=4)
+    import_normals: BoolProperty(name="Import Normals", default=True)
+    import_uvs: BoolProperty(name="Import UVs", default=True)
+    import_vertex_colors: BoolProperty(name="Import Vertex Colors", default=True)
+    import_weights: BoolProperty(name="Import Bone Weights", default=True)
+
+    def execute(self, context):
+        mset = parse_mset_file(self.filepath, convert_coords=True, max_lod=self.lod_index)
+        stem = os.path.basename(self.filepath).rsplit(".", 1)[0]
+        count = 0
+        for mod in mset.models:
+            if not mod.lods:
+                continue
+            lod = mod.lods[min(self.lod_index, len(mod.lods) - 1)]
+            create_mesh_object(
+                lod,
+                mod.name or stem,
+                scale=self.scale,
+                import_normals=self.import_normals,
+                import_uvs=self.import_uvs,
+                import_vertex_colors=self.import_vertex_colors,
+                import_weights=self.import_weights,
+            )
+            count += 1
+        self.report({"INFO"}, f"Imported {count} model(s) from {os.path.basename(self.filepath)}")
+        return {"FINISHED"}
+
+
+class STO_OT_import_texture_file(Operator, ImportHelper):
+    bl_idname = "import_image.sto_wtex"
+    bl_label = "Star Trek Online Texture (.wtex/.htex)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".wtex"
+    filter_glob: StringProperty(default="*.wtex;*.htex", options={"HIDDEN"})
+    pack_textures: BoolProperty(name="Pack into .blend", default=True)
+
+    def execute(self, context):
+        prefs = get_addon_prefs(context)
+        crunch_exe = prefs.crunch_exe_path if prefs else ""
+        tex = decode_texture_file(self.filepath, crunch_exe=crunch_exe or None)
+        cs = "Non-Color" if tex.is_normal_map else "sRGB"
+        img = create_blender_image(tex, colorspace=cs, pack_into_blend=self.pack_textures)
+        self.report({"INFO"}, f"Imported texture '{img.name}' ({img.size[0]}x{img.size[1]})")
+        return {"FINISHED"}
+
+
+class STO_OT_import_skel_file(Operator, ImportHelper):
+    bl_idname = "import_armature.sto_skel"
+    bl_label = "Star Trek Online Skeleton (.skel)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".skel"
+    filter_glob: StringProperty(default="*.skel", options={"HIDDEN"})
+    scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+
+    def execute(self, context):
+        skel = parse_skel_file(self.filepath)
+        arm = build_blender_armature(
+            skel,
+            os.path.basename(self.filepath).rsplit(".", 1)[0],
+            scale=self.scale,
+            skel_path=self.filepath,
+        )
+        self.report({"INFO"}, f"Imported Armature '{arm.name}' ({len(skel.bones)} bones)")
+        return {"FINISHED"}
+
+
+class STO_OT_import_atrk_file(Operator, ImportHelper):
+    bl_idname = "import_anim.sto_atrk"
+    bl_label = "Star Trek Online Animation (.atrk)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".atrk"
+    filter_glob: StringProperty(default="*.atrk", options={"HIDDEN"})
+    scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+
+    def execute(self, context):
+        arm_obj = _find_target_armature(context)
+        if arm_obj is None:
+            self.report({"WARNING"}, "Select an Armature object (or rigged mesh) to import an Action onto")
+            return {"CANCELLED"}
+        try:
+            anim = parse_atrk_file(self.filepath)
+        except AtrkCompressedError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        scale = float(arm_obj.get("sto_import_scale", self.scale))
+        act, _slot = build_blender_action(anim, arm_obj, scale=scale, assign_to_armature=True)
+        self.report({"INFO"}, f"Imported Action '{act.name}' ({anim.total_frames} frames) onto '{arm_obj.name}'")
+        return {"FINISHED"}
+
+
+def _menu_func_import(self, context) -> None:
+    self.layout.operator(STO_OT_import_mset_file.bl_idname, text="Star Trek Online Model (.mset)")
+    self.layout.operator(STO_OT_import_texture_file.bl_idname, text="Star Trek Online Texture (.wtex/.htex)")
+    self.layout.operator(STO_OT_import_skel_file.bl_idname, text="Star Trek Online Skeleton (.skel)")
+    self.layout.operator(STO_OT_import_atrk_file.bl_idname, text="Star Trek Online Animation (.atrk)")
+
+
+_CLASSES = (
+    STO_OT_autodetect_piggs,
+    STO_OT_refresh_index,
+    STO_OT_import_retail_ship,
+    STO_OT_import_ship_kit,
+    STO_OT_import_character,
+    STO_OT_import_prop,
+    STO_OT_import_zone,
+    STO_OT_import_mset_vfs,
+    STO_OT_import_texture_vfs,
+    STO_OT_import_skel_vfs,
+    STO_OT_import_atrk_vfs,
+    STO_OT_import_mset_file,
+    STO_OT_import_texture_file,
+    STO_OT_import_skel_file,
+    STO_OT_import_atrk_file,
+)
+
+
+def register() -> None:
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.TOPBAR_MT_file_import.append(_menu_func_import)
+
+
+def unregister() -> None:
+    bpy.types.TOPBAR_MT_file_import.remove(_menu_func_import)
+    for cls in reversed(_CLASSES):
+        bpy.utils.unregister_class(cls)

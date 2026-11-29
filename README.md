@@ -1,0 +1,23 @@
+# Star Trek Online Importer for Blender 5.2+
+
+A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importing *Star Trek Online* (`.hogg`, `.mset`, `.wtex`, `.htex`, `.skel`) assets directly from your game installation (`piggs/`), built around [PlumberTaskForce/Datamining-Guide](https://github.com/PlumberTaskForce/Datamining-Guide) format knowledge with zero required external tools.
+
+## Key Blender 5.2 Features
+- **Direct `.hogg` Virtual File System**: Reads `bins.hogg`, `data.hogg`, and `texture*.hogg` (including DataList Journals) directly on disk without extracting 100+ GB of unpacked files.
+- **NumPy-Vectorized `.mset` Geometry Decoding**: Vectorized Cryptic 2-bit delta decompression and `mesh.*.foreach_set()` population for vertices, triangles, custom split normals, dual UV maps, vertex colors, subobject materials, and bone weights.
+- **Built-in Pure-Python + NumPy Crunch (`.crn`) & Direct In-Memory Texture Import**: Transcodes `.wtex` and high-res `.htex` (Crunch and raw DDS) textures in memory (with DXT5nm normal-map Z reconstruction), transfers pixel buffers via `foreach_set` with `CHANNEL_PACKED` alpha handling, and packs PNGs into `.blend` (`img.pack()`) for **Cycles Texture Cache** compatibility.
+- **Blender 5.2 Principled BSDF Materials**: Parses Cryptic `PackedStructStream` databases (`Materials.Bin`, `Costumegeometry.Bin`, `Costumematerial.Bin`, `Costumetexture.Bin`) to resolve `"Default"` placeholder materials and STO channels (`_D`, `_N`/`_Nx`/`_Ns`, `_S`, `_L`/`_E`/`_G` glow, and true `_A` opacity) cleanly.
+- **Assembled Retail Ships & Selectable Ship Kits**: Browse and import 750+ named retail ship presets (and 1,300+ NPC/hero ship assemblies) from `Species.Bin` + `Playercostume.Bin` with exact parts, materials, and skeletons, or browse and assemble selectable Ship Kits organized by slot sub-collections.
+- **Preassembled Characters & Creatures**: Browse and import 14,000+ playable species, bridge officers, NPCs, and creatures from `Playercostume.Bin` + `Species.Bin` + `Costumeskeleton.Bin` with exact per-part materials, `Costumebone.Bin` rig attachment, and `.atrk` animations.
+- **Preassembled Props, Prefabs & Weapons**: Browse and import hierarchical Object Library prefabs (rooms, bridges, architectural kits, weapons, environment props) from `Objlib.Bin` + `Modelheaders.Bin` (`Files1`) with full transforms, material swaps, and instanced mesh sharing, plus rigged/dynamic props from `Dyncostume.Bin` and `Playercostume.Bin`.
+- **Whole Maps / Zones**: Browse ~1,460 binned zones from `bin/geobin/maps/` by category and import their placed static models (with per-subobject material swaps), lights, volumes, interactables, and FX/sound markers into typed sub-collections. Decoded with the engine's own parse tables recovered from `GameClient.exe` (`tools/gen_world_schema.py`).
+
+## Documentation
+- [docs/](docs/README.md): file format reference for `.hogg`, `.mset`, `.wtex`/`.htex`, Crunch, `.skel`, `.atrk`, the `Bin/*.Bin` databases and binned map zones, plus material resolution.
+- [docs/ROADMAP.md](docs/ROADMAP.md): known gaps and deferred / future work.
+
+## Installation in Blender 5.2
+1. Install the packaged extension ZIP at `dist/sto_importer-1.1.0.zip` (build it with Blender's extension builder if needed).
+2. In Blender 5.2: **Edit -> Preferences -> Get Extensions -> Install from Disk** (or symlink/copy into `%APPDATA%\Blender Foundation\Blender\5.2\extensions\user_default\sto_importer`).
+3. Enable **Star Trek Online Importer** and verify the **STO Piggs Directory** (`G:\SteamLibrary\steamapps\common\Star Trek Online\Star Trek Online\Live\piggs` or click **Auto-Detect**).
+4. Open the **3D Viewport -> N-Panel -> STO Importer** tab (or **File -> Import** for standalone `.mset`, `.wtex`/`.htex`, `.skel` files).

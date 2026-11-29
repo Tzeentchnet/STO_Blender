@@ -1,0 +1,201 @@
+"""Cryptic Engine .skel skeleton parser."""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+
+@dataclass(slots=True)
+class BoneNode:
+    index: int
+    parent_index: int
+    name: str
+    local_pos: Tuple[float, float, float]   # Cryptic space (x, y, z)
+    local_quat: Tuple[float, float, float, float]  # (x, y, z, w)
+    flags: int
+
+
+@dataclass(slots=True)
+class SkeletonData:
+    name: str
+    bones: List[BoneNode] = field(default_factory=list)
+
+
+def parse_skel_bytes(data: bytes) -> SkeletonData:
+    """Parse an STO .skel binary buffer (handles both legacy and v1 header variants)."""
+    if len(data) < 12:
+        raise ValueError("SKEL buffer too small")
+
+    (first_i32,) = struct.unpack_from("<i", data, 0)
+    if first_i32 == -1:
+        # Newer format: 16-byte header (-1, version, unk1, unk2) before name_len
+        pos = 16
+    else:
+        # Legacy format: starts directly with u32 name_len
+        pos = 0
+
+    (name_len,) = struct.unpack_from("<I", data, pos)
+    pos += 4
+    skel_name = data[pos : pos + name_len].decode("utf-8", errors="ignore")
+    pos += name_len + 1  # null terminator
+
+    bones: List[BoneNode] = []
+
+    def _read_node(parent_idx: int) -> None:
+        nonlocal pos
+        if pos + 4 > len(data):
+            raise ValueError(f"Unexpected EOF reading bone at offset {pos}")
+        (blen,) = struct.unpack_from("<I", data, pos)
+        pos += 4
+        bname = data[pos : pos + blen].decode("utf-8", errors="ignore")
+        pos += blen + 1  # null terminator
+
+        px, py, pz, qx, qy, qz, qw = struct.unpack_from("<7f", data, pos)
+        pos += 28
+        flags = data[pos]
+        pos += 1
+
+        idx = len(bones)
+        bones.append(
+            BoneNode(
+                index=idx,
+                parent_index=parent_idx,
+                name=bname,
+                local_pos=(px, py, pz),
+                local_quat=(qx, qy, qz, qw),
+                flags=flags,
+            )
+        )
+        # Right-sibling (bit 0) is serialized before left-child (bit 1) in Cryptic .skel
+        if flags & 1:
+            _read_node(parent_idx)
+        if flags & 2:
+            _read_node(idx)
+
+    _read_node(-1)
+    return SkeletonData(name=skel_name, bones=bones)
+
+
+def _quat_rotate_vec3(
+    q: Tuple[float, float, float, float],
+    v: Tuple[float, float, float],
+) -> Tuple[float, float, float]:
+    """Rotate 3D vector `v` by Cryptic conjugate quaternion `q = (qx, qy, qz, qw)`."""
+    # Negate imaginary part to convert Cryptic's conjugate convention to active rotation
+    qx, qy, qz, qw = -q[0], -q[1], -q[2], q[3]
+    norm2 = qx * qx + qy * qy + qz * qz + qw * qw
+    if norm2 > 1e-12 and abs(norm2 - 1.0) > 1e-6:
+        inv = norm2 ** -0.5
+        qx *= inv
+        qy *= inv
+        qz *= inv
+        qw *= inv
+    vx, vy, vz = v
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+def apply_mountpoint_overrides(
+    skel: SkeletonData,
+    part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]],
+    part_bones: Iterable[str] = (),
+    skinned_bones: Iterable[str] = (),
+) -> SkeletonData:
+    """Return a copy of `skel` with child bone positions overridden from per-part Mountpoints."""
+    bones = [
+        BoneNode(
+            index=b.index,
+            parent_index=b.parent_index,
+            name=b.name,
+            local_pos=b.local_pos,
+            local_quat=b.local_quat,
+            flags=b.flags,
+        )
+        for b in skel.bones
+    ]
+    by_name = {b.name.lower(): b.index for b in bones}
+    part_bone_set = {bn.lower() for bn in part_bones if bn}
+    skinned_set = {bn.lower() for bn in skinned_bones if bn}
+
+    def _rel_pos_from_ancestor(bone_idx: int, ancestor_idx: int) -> Tuple[float, float, float]:
+        px, py, pz = 0.0, 0.0, 0.0
+        cur = bone_idx
+        while cur >= 0 and cur != ancestor_idx:
+            bn = bones[cur]
+            rx, ry, rz = _quat_rotate_vec3(bn.local_quat, (px, py, pz))
+            px = bn.local_pos[0] + rx
+            py = bn.local_pos[1] + ry
+            pz = bn.local_pos[2] + rz
+            cur = bn.parent_index
+        return (px, py, pz)
+
+    valid_parents = [
+        (pbone.lower(), mps)
+        for pbone, mps in part_mountpoints.items()
+        if pbone and pbone.lower() in by_name and mps
+    ]
+    valid_parents.sort(key=lambda item: by_name[item[0]])
+
+    overridden_bones: set[int] = set()
+    for pbone_l, mps in valid_parents:
+        p_idx = by_name[pbone_l]
+
+        # Pass 1: exact direct children of p_idx
+        for b in bones:
+            if b.parent_index != p_idx:
+                continue
+            b_low = b.name.lower()
+            if b_low in mps and b_low not in skinned_set:
+                b.local_pos = mps[b_low]
+                overridden_bones.add(b.index)
+
+        # Pass 2: wrapped descendants via non-part Base/Crank wrapper bones
+        for mp_key, mp_pos in mps.items():
+            b_idx = by_name.get(mp_key)
+            if b_idx is None or bones[b_idx].parent_index == p_idx or mp_key in skinned_set:
+                continue
+
+            chain: List[int] = []
+            cur = bones[b_idx].parent_index
+            while cur >= 0 and cur != p_idx and len(chain) < 3:
+                chain.append(cur)
+                cur = bones[cur].parent_index
+            if cur != p_idx or not chain:
+                continue
+
+            ok_chain = True
+            for w_idx in chain:
+                w_low = bones[w_idx].name.lower()
+                if w_low in part_bone_set or ("base" not in w_low and "crank" not in w_low):
+                    ok_chain = False
+                    break
+            if not ok_chain:
+                continue
+
+            direct_child_idx = chain[-1]
+            if direct_child_idx in overridden_bones:
+                continue
+
+            cur_rel = _rel_pos_from_ancestor(b_idx, p_idx)
+            dx = mp_pos[0] - cur_rel[0]
+            dy = mp_pos[1] - cur_rel[1]
+            dz = mp_pos[2] - cur_rel[2]
+            dc = bones[direct_child_idx]
+            dc.local_pos = (dc.local_pos[0] + dx, dc.local_pos[1] + dy, dc.local_pos[2] + dz)
+            overridden_bones.add(direct_child_idx)
+
+    return SkeletonData(name=skel.name, bones=bones)
+
+
+def parse_skel_file(filepath: str | Path) -> SkeletonData:
+    with open(filepath, "rb") as f:
+        return parse_skel_bytes(f.read())

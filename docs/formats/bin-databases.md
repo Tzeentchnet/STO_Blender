@@ -1,0 +1,246 @@
+# `.Bin` Databases
+
+This page lists each `Bin/*.Bin` file the addon reads, its record layout as far as the addon decodes it, and what the importer uses it for. For the container formats (ParseN, inline records, PackedStructStream, pstr), see [Cryptic `.Bin` containers](bin-containers.md).
+
+**Legend.** **pstr** is a padded string (see [Conventions](conventions.md#string-encodings)). *String scan* means the field is not read from a fixed position: the record is scanned for printable ASCII runs (`[\x20-\x7e]{3,160}`) and matched by content. These fields are heuristic.
+
+| Database | Body | Reader | Used for |
+|---|---|---|---|
+| [`Materials.Bin`](#materialsbin) | PSS | `StoMaterialResolver` | Material → shader template + texture stems |
+| [`Costumematerial.Bin`](#costumematerialbin-cmat) | PSS | `StoMaterialResolver` | Costume material → CTEX / Materials.Bin / textures |
+| [`Costumetexture.Bin`](#costumetexturebin-ctex) | PSS | `StoMaterialResolver` | Costume texture set → texture stems per slot |
+| [`Costumegeometry.Bin`](#costumegeometrybin-cgeo) | Inline | `StoMaterialResolver` | Costume part → bone, `.mset`, model, default materials |
+| [`Modelheaders.Bin`](#modelheadersbin) | Inline | `StoModelHeaders` | Model → source `.mset`, skin bone list, mountpoints |
+| [`Costumebone.Bin`](#costumebonebin) | Inline | `StoModelHeaders` | Costume bone → skeleton bone name |
+| [`Species.Bin`](#speciesbin) | Inline | `StoShipCatalog`, `StoCharacterCatalog` | Species → skeleton, named costume presets |
+| [`Playercostume.Bin`](#playercostumebin) | PSS | ship/character/prop catalogs | Costume → ordered parts, materials, textures, colors |
+| [`Skelinfos.Bin`](#skelinfosbin) | Inline | `load_skel_info_map` | Skeleton-info name → `.skel` path |
+| [`Costumeskeleton.Bin`](#costumeskeletonbin) | Inline | `load_costume_skeleton_map` | Costume skeleton name → `.skel` path |
+| [`Objlib.Bin`](#objlibbin) | Inline | `StoPropCatalog` | Object library group tree, transforms, material swaps |
+| [`Dyncostume.Bin`](#dyncostumebin) | Inline | `parse_dyncostume_bin` | Animated/dynamic props: skeleton + parts |
+| [`Clientmessagesenglish.Bin`](bin-containers.md#localized-messages-clientmessagesenglishbin) | Inline | `load_english_messages` | English display names |
+
+All databases are loaded lazily the first time a catalog needs them. A database that is missing or fails to parse is treated as empty.
+
+---
+
+## Materials.Bin
+
+**Body:** PSS, with an extra leading inline list that is skipped. The index entry layout is `pstr name; u32 bit_offset; pstr file` (see [PSS](bin-containers.md#record-index-entries)).
+
+The decoded string list for a material is read by **position and content**:
+
+| Position / content | Meaning |
+|---|---|
+| `[0]` | Material name |
+| `[2]` | **Shader template** name, e.g. `Character_Master_…`, `Standard_Translucent_Veryhigh`, `Multi_Scroll_Template_01`. Picks the [shader kind](materials.md#shader-kinds) and transparency. Template names containing `nocutout` / `noalphacutout` suppress alpha cut-out. |
+| A known **slot label** (`DiffuseMap`, `NormalMap`, `SpecularMap`, `Specex_Lumi_Alpha_Texture`, `LumiMap`, `ColorTint_Texture`, …) | Sets the slot for the **next** texture stem |
+| A string that is a known texture stem | A texture reference. Assigned to the pending slot, or classified by suffix. |
+| Strings containing `/`, `\`, `.` or a space | Skipped (paths, message keys) |
+
+The full slot-label table is in [Materials & textures](materials.md#slot-labels).
+
+## Costumematerial.Bin (CMAT)
+
+**Body:** PSS. A costume material ("CMAT") is named in `Playercostume` / `Costumegeometry` records. Its string list after `[0]` (name, scope, `.Cmat` path, `M.*` message key, `Trim_*`) mixes:
+
+* **CTEX names** (found in `Costumetexture.Bin`),
+* **Materials.Bin names** (the underlying shader material), and
+* bare **texture stems**.
+
+`_populate_from_cmat` sorts these into three lists and resolves them in this order: Materials.Bin first (to set the shader kind and transparency), then CTEX sets (costume-chosen CTEXs first, then CTEXs whose names share the most `_` tokens with the CMAT), then direct texture stems.
+
+## Costumetexture.Bin (CTEX)
+
+**Body:** PSS. A CTEX names the textures for one costume texture set. Its string list contains `Default_*` **template placeholders**, each followed by the real texture for that slot:
+
+| Placeholder prefix | Next texture goes to |
+|---|---|
+| `default_specex_lumi_alpha` | packed `_E` (SpecEx/Lumi/Alpha) |
+| `default_colortint` | tint mask (`_C`) |
+| `default_basediffuse`, `default_diffuse`, `default_alpha_d` | diffuse |
+| `default_basenormal`, `default_normal` | normal |
+| `default_specular` | specular |
+| `default_overall`, `default_roving`, `default_forehead` | ignored (detail / overlay maps) |
+
+## Costumegeometry.Bin (CGEO)
+
+**Body:** inline records. A CGEO is a costume part: one piece of geometry attached to one bone.
+
+```
+pstr  name              CGEO name (lookup key, case-insensitive)
+pstr  scope             e.g. "ship_fe5/…" (ships are grouped by the first path segment)
+u32   unknown
+u32   sub_size
+u8    sub[sub_size]     DisplayName message; begins with a pstr message key
+pstr  bone              costume bone the part attaches to
+pstr  mset_name         .mset stem
+pstr  model_name        model inside the .mset
+u32   unknown
+pstr  default_material
+u32   material_count    (< 256)
+material_count × pstr   allowed / alternate materials
+```
+
+`materials` is the de-duplicated list `[default_material, *alternates]`. When an `.mset` names a placeholder material, `_find_cgeo` locates the part's CGEO by name, model or `.mset` stem. It tries name variants: a stripped `geo_` prefix, normalized trailing digits, and a `_01` fallback. `_pick_default_cmat` then picks a material, skipping `mirror` / `destroyed` / `terran` / `remastered_old` variants and preferring one that shares ≥ 2 name tokens with the model.
+
+To map a CGEO to a file, the catalogs try `mset_name`, then `name`, then `model_name` against the VFS `.mset` stem index.
+
+## Modelheaders.Bin
+
+**Body:** inline records. Uses the ParseN [`Files1`](bin-containers.md#files1-section) table.
+
+```
+pstr  full_name               "stem.Model" or "Model"
+u32   files1_index            index + 2 into Files1 (0 and 1 are reserved sentinels)
+u32   altpivot_count          (≤ 1024)
+altpivot_count × {
+    u32  sub_size
+    sub:
+        pstr  name            "Mountpoint_<bone>" for mountpoints; other names ignored
+        f32   v[9]            v[3..5] = mountpoint position (Cryptic space); others not interpreted
+}
+u32   bone_count              (1 … 512)
+bone_count × pstr             skin bone names (the matrix palette for MSET BLK_MATIDXS)
+```
+
+The addon uses it to build:
+
+* **model → `.mset`**: `Files1[files1_index - 2]` gives the source file. Its stem is matched to a VFS `.mset`. Used to resolve Objlib model names.
+* **skin bone list**: maps MSET per-vertex matrix indices to bone names. See [MSET skin weights](mset.md#skin-weights).
+* **mountpoints**: `{bone: (x, y, z)}`, used by [`apply_mountpoint_overrides`](skel.md#mountpoint-overrides-ships).
+
+Each table is keyed by both the full lowercase name and the part after the last `.`.
+
+## Costumebone.Bin
+
+**Body:** inline records.
+
+```
+pstr  costume_bone_name
+u32   size; u8 display_name_message[size]
+u32   file_index
+7 × { u32 size; u8 data[size] }     skipped sub-structures
+pstr  region
+pstr  skeleton_bone                 the actual skeleton bone name
+```
+
+`resolve_skeleton_bone` uses it, together with case-insensitive matching, a stripped `prefix_`, and stripped `winpods` / `windows` suffixes, to find which skeleton bone a costume part attaches to.
+
+## Species.Bin
+
+**Body:** inline records. Only the first field is read at a fixed position. The rest is a *string scan*.
+
+| Item | How it is found |
+|---|---|
+| species id | `pstr` at offset 0. Ship species start with `Ship_`. |
+| skeleton | First scanned string ending in `_skeleton` |
+| faction (ships) | Tokens in the first 8 strings: `_fed_` → Federation, `_klg_` → Klingon, `_rmn_` / `_rom_` → Romulan, `_dom_` / `_jem_` → Dominion |
+| costume presets | String triples `PresetName`, `Species.<sp>.Costume.<Preset>` (message key), `<CostumeId>`. The costume id must exist in `Playercostume.Bin`. |
+| display names | `Species.<sp>.Name` and the preset message keys, looked up in `Clientmessagesenglish.Bin` |
+
+Ship species also define the **ship kits**. A kit collects every CGEO whose scope starts with `ship_<code>`, plus every `.mset` whose filename matches `^(geo_)?(ship_<faction>_<code>)_…`. VFS `.mset` prefixes that no species covers become extra kits.
+
+## Playercostume.Bin
+
+**Body:** PSS. Every costume (player species presets, bridge officers, NPCs, creatures, ships, animated objects) is a record. The source file path classifies it:
+
+| Source path contains | Catalog / category |
+|---|---|
+| `/ships/` (not `/mt/`) | Ships (NPC/hero ships, if not already a species preset) |
+| `/objects/`, `/turret/`, `/drones/` | Animated props |
+| `/test/`, `test_…` | Characters, TEST |
+| `/items/`, `/overlay/` | Characters, OUTFITS |
+| `/bridgeofficers/`, `/boff/`, `boff_…` | Characters, BOFF |
+| `/species/player/`, `/tailor_presets/` | Characters, SPECIES |
+| `/beasts/`, `/spider/`, `/scorpion/`, … | Characters, CREATURES |
+| otherwise | Characters, NPC (excluding `/costume_fx/`) |
+
+Names ending in `_unlock` are skipped.
+
+### String list interpretation
+
+| Position / content | Meaning |
+|---|---|
+| `[0]` | Costume name |
+| `[3]` (or the first match in `[2:8]`) | **Costume skeleton** name, if it resolves through `Skelinfos`/`Costumeskeleton` or a `.skel` stem |
+| any string ending in `_skeleton` | Ship skeleton name |
+| a **CGEO** name | Starts a new part |
+| a **CMAT** / Materials.Bin name right after a CGEO | That part's material |
+| **CTEX** names after the CMAT | That part's preferred texture sets |
+| anything else | Ends the current part's CTEX list |
+
+The ship and character resolvers then apply extra rules:
+
+* **Ships** keep an active material per *bucket* (`hull`, `winpod`, `idname`, `idnumber`, `fleetlogo`, `decal`). A material string applies to the latest part's bucket and back-fills earlier parts in that bucket that have no material.
+* **Characters** copy explicit materials across mirrored L/R bones (`ArmL` ↔ `ArmR`, `…_L` ↔ `…_R`). Parts still without a material use their CGEO default. Costume colors come from the bit stream ([Packed fields](bin-containers.md#packed-fields-playercostume-colors)).
+
+## Skelinfos.Bin
+
+**Body:** inline records. `pstr name`, then a *string scan* of the next strings (`[1:8]`) for a path, with or without `.skel`, relative to `animation_library/skeletons/`. Maps the name to the canonical `.skel` file.
+
+## Costumeskeleton.Bin
+
+**Body:** inline records. `pstr name`, then a *string scan* of `[1:10]`. Each candidate `x` is tried as `x`, `skel_x` and `x` without `_skeleton` against the `.skel` stem index. Names already resolved through Skelinfos are not overridden.
+
+When a `.skel` stem matches several files, the stem index prefers `/ground/` and penalizes `/old/`, `_test`, `/face/`, `/coredefault/` and `/space/ships/` (characters). For ships, `/space/ships/` is preferred.
+
+## Objlib.Bin
+
+**Body:** inline records, read from the ParseN payload start. Each record is a **GroupDef**: a node in the object library that can hold a model and/or child group references.
+
+```
+i32   uid
+pstr  name
+u32   unknown
+pstr  scope                 e.g. "Weapons/…", "Encounters/UGC/…"
+pstr  tags
+u8    unknown[25]
+u32   child_count           (≤ 5000)
+child_count × {
+    u32  size
+    sub:
+        i32   child_uid
+        u32   unknown
+        pstr  child_name
+        f32   pos[3]        Cryptic space, feet
+        f32   rot_pyr[3]    pitch, yaw, roll (radians)
+        f32   scale[3]
+}
+tail ...                    model reference and material swaps (heuristic, below)
+```
+
+**Tail (heuristic):**
+
+* **Model:** a *string scan* of the tail, starting at byte 640 when the tail is longer than that. The first string that `Modelheaders.Bin` resolves to an `.mset` becomes the group's model.
+* **Material swaps** (only when the tail is longer than 680 bytes): starting at byte 640, step through 4-byte-aligned positions looking for `u32 size` (12 … 512) followed by `pstr original; pstr replacement`. Both names must be known materials. Swaps are inherited by child groups, and a child's own swaps override its parent's.
+
+**Filtering and categories:**
+
+* Groups and children whose name or model contains `_coll`, `_collision`, `_occluder`, `diffuse_probe`, `light_probe`, `sound_emitter` or `invisible`, or ends with `_col`, `_volume`, `_trigger` or `_spawn`, are treated as collision or helper objects and skipped.
+* `Encounters/UGC/…` scopes are excluded.
+* Category: **WEAPONS** if the scope is `Weapons/…` or the name starts with `wep_`. **PREFABS** if the group has children and ≥ 2 meshes. **ENVIRONMENT** otherwise.
+
+`resolve_objlib_tree` expands a group into an instance tree (max depth 20, max 3000 mesh instances, cycle-safe). Child transforms are converted as described in [Conventions](conventions.md#coordinate-system). Meshes that share the same `.mset`, model, LOD and swaps are instanced.
+
+## Dyncostume.Bin
+
+**Body:** inline records. Dynamic or animated costume objects (drones, FX objects, …).
+
+```
+pstr  name
+u32   file_index
+pstr  skeleton_name
+u32   part_count            (≤ 256)
+part_count × {
+    u32  size
+    sub:
+        pstr  bone          default "Base" if empty
+        pstr  attach        (unused)
+        pstr  geo_spec      "msetStem.ModelName" (or just a stem)
+        pstr  extra         used as the material if `material` is empty
+        pstr  material      "white", "none" and "default" are treated as empty
+}
+```
+
+Parts whose `.mset` stem is not in the VFS are dropped.
