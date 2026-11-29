@@ -812,6 +812,31 @@ def _count_meshes(node):
     return (1 if node.mset_path else 0) + sum(_count_meshes(c) for c in node.children)
 
 
+def test_collision_filter_keeps_collectors_and_collars():
+    from STO_Blender.core.props import is_collision_or_helper_name as is_helper
+
+    for real in (
+        "_Tzenkethi_Space_Asteroid_Collector_Fed_01",
+        "Tzenkethi_Asteroid_Collector_Full_Tank_01",
+        "Dyson_Sphere_Waste_Collectior_Lrg_01",
+        "_Ancient_Hurq_Player_Collect_Room_01",
+        "_Stf_Bridge_Yorktown_Ceiling_Collar_01",
+        "Geo_Vortex_Collapse_Version",
+    ):
+        assert not is_helper(real), real
+    for helper in (
+        "_Brg_Ship_Floor_Plate_04_Coll",
+        "No_Coll",
+        "_Tzenkethi_Dreadnaut_Ring_01_Coll",
+        "Bridge_Spoke_02_Collision_Walls",
+        "_Mu_Stairs_Collison",
+        "_Risa_Ropebridge_Higher_01_Colll",
+        "Rope_No_Collsion",
+        "_X_Collector_Coll",
+    ):
+        assert is_helper(helper), helper
+
+
 def test_objlib_tree_instance_limit_reports_truncation():
     # Root (no mesh) -> 10 groups, each holding 1 mesh + 4 leaf meshes = 50 instances in all.
     groups = [_gd(1, children=range(10, 20), mesh=False)]

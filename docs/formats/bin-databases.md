@@ -258,6 +258,16 @@ child_count × {
 tail ...                    model reference and material swaps (heuristic, below)
 ```
 
+**Animation (tail + 164, decoded by hand, not used yet):** `u32 present`, and if it is 1, `u32 size` (always 90) followed by a `WorldAnimationProperties` body in the plain binary encoding (see [Maps / zones](zones.md#plain-binary-encoding-dw-blobs-info-files)):
+
+```
+f32 TimeOffset              -1 in 2,751 of 2,989 groups (presumably a random phase)
+f32 SwayAngle[3], SwayTime[3], RotationTime[3], ScaleAmount[3], ScaleTime[3], TranslationAmount[3], TranslationTime[3]
+u8  TranslationLoop, LocalSpace
+```
+
+2,989 groups are animated: 1,727 rotate, 873 translate, 786 sway and 376 scale. They sit in 1,444 top-level prefabs, for example every bridge kit, the ship messhalls and `Tzenkethi_Space_Asteroid_Accelerator_01`, whose `Animated_Rings#N` groups spin their rings about local Z with `RotationTime.z` of 10 / −20 / 50, 7 / −12 / 30 and 2 / −5 / 17. Maps that place such a prefab carry the same values in their `animation_entries`. This offset holds in 144,571 of 149,665 records. Almost all of the other 5,081 are generated `…&` variants with a different tail. Check `present ∈ {0, 1}` and `size == 90` before trusting it.
+
 **Tail (heuristic):**
 
 * **Model:** a *string scan* of the tail, starting at byte 640 when the tail is longer than that. The first string that `Modelheaders.Bin` resolves to an `.mset` becomes the group's model.
@@ -265,7 +275,7 @@ tail ...                    model reference and material swaps (heuristic, below
 
 **Filtering and categories:**
 
-* Groups and children whose name or model contains `_coll`, `_collision`, `_occluder`, `diffuse_probe`, `light_probe`, `sound_emitter` or `invisible`, or ends with `_col`, `_volume`, `_trigger` or `_spawn`, are treated as collision or helper objects and skipped.
+* Groups and children whose name or model contains `_coll` (but not `_collect…`, `_collar…` or `_collaps…`: Tzenkethi and Dyson Sphere collectors are real models), `_collision`, `_occluder`, `diffuse_probe`, `light_probe`, `sound_emitter` or `invisible`, or ends with `_col`, `_volume`, `_trigger` or `_spawn`, are treated as collision or helper objects and skipped.
 * `Encounters/UGC/…` scopes are excluded.
 * Category: **WEAPONS** if the scope is `Weapons/…` or the name starts with `wep_`. **PREFABS** if the group has children and ≥ 2 meshes. **ENVIRONMENT** otherwise.
 

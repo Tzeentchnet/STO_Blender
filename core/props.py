@@ -18,9 +18,12 @@ from .modelheaders import StoModelHeaders
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
 
+# "_coll" marks collision proxies (and typos like "_Collison", "_Colll"), but must not catch
+# real words: Collector (Tzenkethi asteroid collectors, Dyson waste collectors), Collect, Collar,
+# Collapse(d).
+_COLLISION_TOKEN_RE = re.compile(r"_coll(?!ect|ar|aps)")
+
 _COLLISION_OR_HELPER_TOKENS = (
-    "_coll",
-    "_collision",
     "_occluder",
     "diffuse_probe",
     "light_probe",
@@ -130,7 +133,7 @@ class PropEntry:
 def is_collision_or_helper_name(name: str, model_name: str = "") -> bool:
     """Return True if an Objlib GroupDef / model is a collision proxy or lighting/sound helper."""
     low = f"{name} {model_name}".lower()
-    if any(tok in low for tok in _COLLISION_OR_HELPER_TOKENS):
+    if _COLLISION_TOKEN_RE.search(low) or any(tok in low for tok in _COLLISION_OR_HELPER_TOKENS):
         return True
     for part in (name.strip().lower(), model_name.strip().lower()):
         if not part:
