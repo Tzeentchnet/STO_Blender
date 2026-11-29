@@ -18,6 +18,7 @@ from typing import Dict, Optional
 
 import numpy as np
 
+from ..core.dds import cube_to_equirect, decode_dds_cube_faces
 from ..core.hogg import StoVfs
 from ..core.wtex import DecodedTexture, decode_texture_bytes, ensure_texture_pixels, set_texture_pixels
 
@@ -199,3 +200,45 @@ def load_vfs_texture(
     if session_cache is not None:
         session_cache[key] = img
     return img
+
+
+def load_vfs_environment(
+    vfs: StoVfs,
+    vfs_path: str,
+    *,
+    pack_into_blend: bool = True,
+    crunch_exe: Optional[str] = None,
+    session_cache: Optional[Dict[tuple, object]] = None,
+):
+    """Load a reflection map: ``(image, "cube")`` for a cube map, ``(image, "sphere")`` otherwise.
+
+    A cube map is resampled to an equirect image in Blender's world axes (``core/dds.py``,
+    ``cube_to_equirect``) for an Environment Texture node. A sphere map is the plain 2D texture.
+    Both load raw (Non-Color), like every shader-graph texture.
+    """
+    key = (vfs_path.lower(), "environment")
+    if session_cache is not None and key in session_cache:
+        return session_cache[key]
+
+    data = vfs.read_bytes(vfs_path)
+    stem = vfs_path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    tex = decode_texture_bytes(
+        data, name=stem, source_path=vfs_path, crunch_exe=crunch_exe,
+        decode_pixels=False, reconstruct_normals=False, all_faces=True,
+    )
+    faces = decode_dds_cube_faces(tex.dds_bytes)
+    if len(faces) == 6:
+        width = max(256, min(2048, 4 * faces[0].shape[1]))
+        rgba = cube_to_equirect(faces, width)
+        env = DecodedTexture(
+            name=f"{stem}_equirect", width=width, height=width // 2, rgba=rgba, dds_bytes=b"",
+            format_name="EQUIRECT", source_path=f"{vfs_path}#equirect", reconstruct_normals=False,
+        )
+        result = (create_blender_image(env, colorspace="Non-Color", pack_into_blend=pack_into_blend), "cube")
+    else:
+        flat = decode_texture_bytes(data, name=stem, source_path=vfs_path, crunch_exe=crunch_exe,
+                                    decode_pixels=False, reconstruct_normals=False)
+        result = (create_blender_image(flat, colorspace="Non-Color", pack_into_blend=pack_into_blend), "sphere")
+    if session_cache is not None:
+        session_cache[key] = result
+    return result

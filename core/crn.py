@@ -421,8 +421,8 @@ def _unpack_alpha_selectors(buf: bytes | memoryview, num: int) -> np.ndarray:
     return raw_u64.view(np.uint8).reshape(num, 8)[:, :6].copy()
 
 
-def _make_dds_header(width: int, height: int, fourcc: bytes, linear_size: int) -> bytes:
-    """Construct a standard 128-byte DDS header for level-0 DXTn/BCn data."""
+def _make_dds_header(width: int, height: int, fourcc: bytes, linear_size: int, *, cube: bool = False) -> bytes:
+    """Construct a standard 128-byte DDS header for level-0 DXTn/BCn data (optionally a cube map)."""
     # DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT | DDSD_LINEARSIZE = 0x81007
     # DDPF_FOURCC = 0x4, DDSCAPS_TEXTURE = 0x1000
     hdr = bytearray(128)
@@ -442,6 +442,9 @@ def _make_dds_header(width: int, height: int, fourcc: bytes, linear_size: int) -
     struct.pack_into("<2I", hdr, 76, 32, 0x00000004)  # DDPF size, DDPF_FOURCC
     hdr[84:88] = fourcc
     struct.pack_into("<I", hdr, 108, 0x00001000)      # DDSCAPS_TEXTURE
+    if cube:
+        # DDSCAPS_COMPLEX | DDSCAPS_TEXTURE; DDSCAPS2_CUBEMAP with all six faces
+        struct.pack_into("<2I", hdr, 108, 0x00001008, 0x0000FE00)
     return bytes(hdr)
 
 
@@ -450,17 +453,20 @@ def transcode_crn_to_dds(
     *,
     crunch_exe: Optional[str] = None,
     verify_crc: bool = False,
+    all_faces: bool = False,
 ) -> Tuple[bytes, int, int, int]:
-    """Transcode Crunch (.crn) bytes to standard DDS bytes.
+    """Transcode Crunch (.crn) bytes to standard DDS bytes (top mip level).
 
-    Returns (dds_bytes, width, height, crn_format).
+    With ``all_faces`` a cube map is written as a DDS cube map (6 faces, ``+X -X +Y -Y +Z -Z``);
+    otherwise only face 0 is. Returns (dds_bytes, width, height, crn_format).
     """
     hdr = parse_crn_header(raw)
     if hdr.format not in _FMT_TO_FOURCC:
         raise ValueError(f"Unsupported Crunch format enum: {hdr.format}")
 
     # Optional external crunch.exe path if user configured it
-    if crunch_exe and os.path.isfile(crunch_exe):
+    nf = max(1, hdr.faces) if all_faces else 1
+    if crunch_exe and os.path.isfile(crunch_exe) and nf == 1:
         res = _try_external_crunch(raw, crunch_exe)
         if res is not None:
             return res, hdr.width, hdr.height, hdr.format
@@ -534,169 +540,173 @@ def transcode_crn_to_dds(
     chunk_tiles = _CHUNK_TILES
 
     if is_dxt1:
-        ep_grid = np.empty((pby, pbx), dtype=np.uint32)
-        sl_grid = np.empty((pby, pbx), dtype=np.uint32)
+        ep_grid = np.empty((nf, pby, pbx), dtype=np.uint32)
+        sl_grid = np.empty((nf, pby, pbx), dtype=np.uint32)
         tile_eps = [0, 0, 0, 0]
-        for cy in range(cy_max):
-            y0 = cy * 2
-            xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
-            for cx in xs:
-                if ce_rem == 0:
-                    ce_bits = dec(ce_dm)
-                    ce_rem = 3
-                enc = ce_bits & 7
-                ce_bits >>= 3
-                ce_rem -= 1
-                nt, tmap = chunk_tiles[enc]
-                for ti in range(nt):
-                    prev_cep = (prev_cep + dec(cep_dm)) % cep_num
-                    tile_eps[ti] = prev_cep
-                x0 = cx * 2
-                ep_grid[y0, x0] = tile_eps[tmap[0]]
-                ep_grid[y0, x0 + 1] = tile_eps[tmap[1]]
-                ep_grid[y0 + 1, x0] = tile_eps[tmap[2]]
-                ep_grid[y0 + 1, x0 + 1] = tile_eps[tmap[3]]
+        for f in range(nf):  # faces follow each other in the level stream; deltas carry over
+            for cy in range(cy_max):
+                y0 = cy * 2
+                xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
+                for cx in xs:
+                    if ce_rem == 0:
+                        ce_bits = dec(ce_dm)
+                        ce_rem = 3
+                    enc = ce_bits & 7
+                    ce_bits >>= 3
+                    ce_rem -= 1
+                    nt, tmap = chunk_tiles[enc]
+                    for ti in range(nt):
+                        prev_cep = (prev_cep + dec(cep_dm)) % cep_num
+                        tile_eps[ti] = prev_cep
+                    x0 = cx * 2
+                    ep_grid[f, y0, x0] = tile_eps[tmap[0]]
+                    ep_grid[f, y0, x0 + 1] = tile_eps[tmap[1]]
+                    ep_grid[f, y0 + 1, x0] = tile_eps[tmap[2]]
+                    ep_grid[f, y0 + 1, x0 + 1] = tile_eps[tmap[3]]
 
-                # Selector indices are delta-coded against the previous block (crnlib crnd_unpack_dxt1)
-                for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
-                    prev_csl = (prev_csl + dec(csl_dm)) % csl_num
-                    sl_grid[y0 + sy, x0 + sx] = prev_csl
+                    # Selector indices are delta-coded against the previous block (crnlib crnd_unpack_dxt1)
+                    for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                        prev_csl = (prev_csl + dec(csl_dm)) % csl_num
+                        sl_grid[f, y0 + sy, x0 + sx] = prev_csl
 
-        ep_idx = ep_grid[:by, :bx].ravel()
-        sl_idx = sl_grid[:by, :bx].ravel()
-        blocks = np.empty((by * bx, 2), dtype="<u4")
+        ep_idx = ep_grid[:, :by, :bx].ravel()
+        sl_idx = sl_grid[:, :by, :bx].ravel()
+        blocks = np.empty((nf * by * bx, 2), dtype="<u4")
         blocks[:, 0] = color_ep[ep_idx]
         blocks[:, 1] = color_sl[sl_idx]
         dxt_bytes = blocks.tobytes()
 
     elif is_dxt5:
-        aep_grid = np.empty((pby, pbx), dtype=np.uint32)
-        cep_grid = np.empty((pby, pbx), dtype=np.uint32)
-        asl_grid = np.empty((pby, pbx), dtype=np.uint32)
-        csl_grid = np.empty((pby, pbx), dtype=np.uint32)
+        aep_grid = np.empty((nf, pby, pbx), dtype=np.uint32)
+        cep_grid = np.empty((nf, pby, pbx), dtype=np.uint32)
+        asl_grid = np.empty((nf, pby, pbx), dtype=np.uint32)
+        csl_grid = np.empty((nf, pby, pbx), dtype=np.uint32)
         a_eps = [0, 0, 0, 0]
         c_eps = [0, 0, 0, 0]
-        for cy in range(cy_max):
-            y0 = cy * 2
-            xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
-            for cx in xs:
-                if ce_rem == 0:
-                    ce_bits = dec(ce_dm)
-                    ce_rem = 3
-                enc = ce_bits & 7
-                ce_bits >>= 3
-                ce_rem -= 1
-                nt, tmap = chunk_tiles[enc]
-                for ti in range(nt):
-                    prev_aep = (prev_aep + dec(aep_dm)) % aep_num
-                    a_eps[ti] = prev_aep
-                for ti in range(nt):
-                    prev_cep = (prev_cep + dec(cep_dm)) % cep_num
-                    c_eps[ti] = prev_cep
-                x0 = cx * 2
-                aep_grid[y0, x0] = a_eps[tmap[0]]
-                aep_grid[y0, x0 + 1] = a_eps[tmap[1]]
-                aep_grid[y0 + 1, x0] = a_eps[tmap[2]]
-                aep_grid[y0 + 1, x0 + 1] = a_eps[tmap[3]]
+        for f in range(nf):  # faces follow each other in the level stream; deltas carry over
+            for cy in range(cy_max):
+                y0 = cy * 2
+                xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
+                for cx in xs:
+                    if ce_rem == 0:
+                        ce_bits = dec(ce_dm)
+                        ce_rem = 3
+                    enc = ce_bits & 7
+                    ce_bits >>= 3
+                    ce_rem -= 1
+                    nt, tmap = chunk_tiles[enc]
+                    for ti in range(nt):
+                        prev_aep = (prev_aep + dec(aep_dm)) % aep_num
+                        a_eps[ti] = prev_aep
+                    for ti in range(nt):
+                        prev_cep = (prev_cep + dec(cep_dm)) % cep_num
+                        c_eps[ti] = prev_cep
+                    x0 = cx * 2
+                    aep_grid[f, y0, x0] = a_eps[tmap[0]]
+                    aep_grid[f, y0, x0 + 1] = a_eps[tmap[1]]
+                    aep_grid[f, y0 + 1, x0] = a_eps[tmap[2]]
+                    aep_grid[f, y0 + 1, x0 + 1] = a_eps[tmap[3]]
 
-                cep_grid[y0, x0] = c_eps[tmap[0]]
-                cep_grid[y0, x0 + 1] = c_eps[tmap[1]]
-                cep_grid[y0 + 1, x0] = c_eps[tmap[2]]
-                cep_grid[y0 + 1, x0 + 1] = c_eps[tmap[3]]
+                    cep_grid[f, y0, x0] = c_eps[tmap[0]]
+                    cep_grid[f, y0, x0 + 1] = c_eps[tmap[1]]
+                    cep_grid[f, y0 + 1, x0] = c_eps[tmap[2]]
+                    cep_grid[f, y0 + 1, x0 + 1] = c_eps[tmap[3]]
 
-                for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
-                    prev_asl = (prev_asl + dec(asl_dm)) % asl_num
-                    asl_grid[y0 + sy, x0 + sx] = prev_asl
-                    prev_csl = (prev_csl + dec(csl_dm)) % csl_num
-                    csl_grid[y0 + sy, x0 + sx] = prev_csl
+                    for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                        prev_asl = (prev_asl + dec(asl_dm)) % asl_num
+                        asl_grid[f, y0 + sy, x0 + sx] = prev_asl
+                        prev_csl = (prev_csl + dec(csl_dm)) % csl_num
+                        csl_grid[f, y0 + sy, x0 + sx] = prev_csl
 
-        nblocks = by * bx
+        nblocks = nf * by * bx
         out_u8 = np.empty((nblocks, 16), dtype=np.uint8)
-        out_u8[:, 0:2] = alpha_ep[aep_grid[:by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
-        out_u8[:, 2:8] = alpha_sl[asl_grid[:by, :bx].ravel()]
-        out_u8[:, 8:12] = color_ep[cep_grid[:by, :bx].ravel()].view(np.uint8).reshape(nblocks, 4)
-        out_u8[:, 12:16] = color_sl[csl_grid[:by, :bx].ravel()].view(np.uint8).reshape(nblocks, 4)
+        out_u8[:, 0:2] = alpha_ep[aep_grid[:, :by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
+        out_u8[:, 2:8] = alpha_sl[asl_grid[:, :by, :bx].ravel()]
+        out_u8[:, 8:12] = color_ep[cep_grid[:, :by, :bx].ravel()].view(np.uint8).reshape(nblocks, 4)
+        out_u8[:, 12:16] = color_sl[csl_grid[:, :by, :bx].ravel()].view(np.uint8).reshape(nblocks, 4)
         dxt_bytes = out_u8.tobytes()
 
     elif is_dxn:
-        a0_ep = np.empty((pby, pbx), dtype=np.uint32)
-        a1_ep = np.empty((pby, pbx), dtype=np.uint32)
-        a0_sl = np.empty((pby, pbx), dtype=np.uint32)
-        a1_sl = np.empty((pby, pbx), dtype=np.uint32)
+        a0_ep = np.empty((nf, pby, pbx), dtype=np.uint32)
+        a1_ep = np.empty((nf, pby, pbx), dtype=np.uint32)
+        a0_sl = np.empty((nf, pby, pbx), dtype=np.uint32)
+        a1_sl = np.empty((nf, pby, pbx), dtype=np.uint32)
         e0 = [0, 0, 0, 0]
         e1 = [0, 0, 0, 0]
-        for cy in range(cy_max):
-            y0 = cy * 2
-            xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
-            for cx in xs:
-                if ce_rem == 0:
-                    ce_bits = dec(ce_dm)
-                    ce_rem = 3
-                enc = ce_bits & 7
-                ce_bits >>= 3
-                ce_rem -= 1
-                nt, tmap = chunk_tiles[enc]
-                for ti in range(nt):
-                    prev_aep = (prev_aep + dec(aep_dm)) % aep_num
-                    e0[ti] = prev_aep
-                for ti in range(nt):
-                    prev_aep2 = (prev_aep2 + dec(aep_dm)) % aep_num
-                    e1[ti] = prev_aep2
-                x0 = cx * 2
-                a0_ep[y0, x0], a0_ep[y0, x0 + 1], a0_ep[y0 + 1, x0], a0_ep[y0 + 1, x0 + 1] = (
-                    e0[tmap[0]], e0[tmap[1]], e0[tmap[2]], e0[tmap[3]]
-                )
-                a1_ep[y0, x0], a1_ep[y0, x0 + 1], a1_ep[y0 + 1, x0], a1_ep[y0 + 1, x0 + 1] = (
-                    e1[tmap[0]], e1[tmap[1]], e1[tmap[2]], e1[tmap[3]]
-                )
-                for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
-                    prev_asl = (prev_asl + dec(asl_dm)) % asl_num
-                    a0_sl[y0 + sy, x0 + sx] = prev_asl
-                    prev_asl2 = (prev_asl2 + dec(asl_dm)) % asl_num
-                    a1_sl[y0 + sy, x0 + sx] = prev_asl2
+        for f in range(nf):  # faces follow each other in the level stream; deltas carry over
+            for cy in range(cy_max):
+                y0 = cy * 2
+                xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
+                for cx in xs:
+                    if ce_rem == 0:
+                        ce_bits = dec(ce_dm)
+                        ce_rem = 3
+                    enc = ce_bits & 7
+                    ce_bits >>= 3
+                    ce_rem -= 1
+                    nt, tmap = chunk_tiles[enc]
+                    for ti in range(nt):
+                        prev_aep = (prev_aep + dec(aep_dm)) % aep_num
+                        e0[ti] = prev_aep
+                    for ti in range(nt):
+                        prev_aep2 = (prev_aep2 + dec(aep_dm)) % aep_num
+                        e1[ti] = prev_aep2
+                    x0 = cx * 2
+                    a0_ep[f, y0, x0], a0_ep[f, y0, x0 + 1], a0_ep[f, y0 + 1, x0], a0_ep[f, y0 + 1, x0 + 1] = (
+                        e0[tmap[0]], e0[tmap[1]], e0[tmap[2]], e0[tmap[3]]
+                    )
+                    a1_ep[f, y0, x0], a1_ep[f, y0, x0 + 1], a1_ep[f, y0 + 1, x0], a1_ep[f, y0 + 1, x0 + 1] = (
+                        e1[tmap[0]], e1[tmap[1]], e1[tmap[2]], e1[tmap[3]]
+                    )
+                    for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                        prev_asl = (prev_asl + dec(asl_dm)) % asl_num
+                        a0_sl[f, y0 + sy, x0 + sx] = prev_asl
+                        prev_asl2 = (prev_asl2 + dec(asl_dm)) % asl_num
+                        a1_sl[f, y0 + sy, x0 + sx] = prev_asl2
 
-        nblocks = by * bx
+        nblocks = nf * by * bx
         out_u8 = np.empty((nblocks, 16), dtype=np.uint8)
-        out_u8[:, 0:2] = alpha_ep[a0_ep[:by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
-        out_u8[:, 2:8] = alpha_sl[a0_sl[:by, :bx].ravel()]
-        out_u8[:, 8:10] = alpha_ep[a1_ep[:by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
-        out_u8[:, 10:16] = alpha_sl[a1_sl[:by, :bx].ravel()]
+        out_u8[:, 0:2] = alpha_ep[a0_ep[:, :by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
+        out_u8[:, 2:8] = alpha_sl[a0_sl[:, :by, :bx].ravel()]
+        out_u8[:, 8:10] = alpha_ep[a1_ep[:, :by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
+        out_u8[:, 10:16] = alpha_sl[a1_sl[:, :by, :bx].ravel()]
         dxt_bytes = out_u8.tobytes()
 
     else:  # is_dxt5a
-        a_ep_g = np.empty((pby, pbx), dtype=np.uint32)
-        a_sl_g = np.empty((pby, pbx), dtype=np.uint32)
+        a_ep_g = np.empty((nf, pby, pbx), dtype=np.uint32)
+        a_sl_g = np.empty((nf, pby, pbx), dtype=np.uint32)
         eps = [0, 0, 0, 0]
-        for cy in range(cy_max):
-            y0 = cy * 2
-            xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
-            for cx in xs:
-                if ce_rem == 0:
-                    ce_bits = dec(ce_dm)
-                    ce_rem = 3
-                enc = ce_bits & 7
-                ce_bits >>= 3
-                ce_rem -= 1
-                nt, tmap = chunk_tiles[enc]
-                for ti in range(nt):
-                    prev_aep = (prev_aep + dec(aep_dm)) % aep_num
-                    eps[ti] = prev_aep
-                x0 = cx * 2
-                a_ep_g[y0, x0], a_ep_g[y0, x0 + 1], a_ep_g[y0 + 1, x0], a_ep_g[y0 + 1, x0 + 1] = (
-                    eps[tmap[0]], eps[tmap[1]], eps[tmap[2]], eps[tmap[3]]
-                )
-                for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
-                    prev_asl = (prev_asl + dec(asl_dm)) % asl_num
-                    a_sl_g[y0 + sy, x0 + sx] = prev_asl
+        for f in range(nf):  # faces follow each other in the level stream; deltas carry over
+            for cy in range(cy_max):
+                y0 = cy * 2
+                xs = range(cx_max) if (cy & 1) == 0 else range(cx_max - 1, -1, -1)
+                for cx in xs:
+                    if ce_rem == 0:
+                        ce_bits = dec(ce_dm)
+                        ce_rem = 3
+                    enc = ce_bits & 7
+                    ce_bits >>= 3
+                    ce_rem -= 1
+                    nt, tmap = chunk_tiles[enc]
+                    for ti in range(nt):
+                        prev_aep = (prev_aep + dec(aep_dm)) % aep_num
+                        eps[ti] = prev_aep
+                    x0 = cx * 2
+                    a_ep_g[f, y0, x0], a_ep_g[f, y0, x0 + 1], a_ep_g[f, y0 + 1, x0], a_ep_g[f, y0 + 1, x0 + 1] = (
+                        eps[tmap[0]], eps[tmap[1]], eps[tmap[2]], eps[tmap[3]]
+                    )
+                    for sy, sx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                        prev_asl = (prev_asl + dec(asl_dm)) % asl_num
+                        a_sl_g[f, y0 + sy, x0 + sx] = prev_asl
 
-        nblocks = by * bx
+        nblocks = nf * by * bx
         out_u8 = np.empty((nblocks, 8), dtype=np.uint8)
-        out_u8[:, 0:2] = alpha_ep[a_ep_g[:by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
-        out_u8[:, 2:8] = alpha_sl[a_sl_g[:by, :bx].ravel()]
+        out_u8[:, 0:2] = alpha_ep[a_ep_g[:, :by, :bx].ravel()].view(np.uint8).reshape(nblocks, 2)
+        out_u8[:, 2:8] = alpha_sl[a_sl_g[:, :by, :bx].ravel()]
         dxt_bytes = out_u8.tobytes()
 
     fourcc = _FMT_TO_FOURCC[fmt]
-    dds_hdr = _make_dds_header(w, h, fourcc, len(dxt_bytes))
+    dds_hdr = _make_dds_header(w, h, fourcc, len(dxt_bytes) // nf, cube=nf == 6)
     return dds_hdr + dxt_bytes, w, h, fmt
 
 

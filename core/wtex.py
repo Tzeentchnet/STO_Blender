@@ -87,11 +87,13 @@ def decode_texture_bytes(
     crunch_exe: Optional[str] = None,
     reconstruct_normals: bool = True,
     decode_pixels: bool = True,
+    all_faces: bool = False,
 ) -> DecodedTexture:
     """Decode an STO .wtex or .htex buffer in memory (no temp files) to DDS bytes.
 
     With ``decode_pixels`` the RGBA pixels are decoded too (NumPy, ``core/dds.py``); without it
-    ``rgba`` stays None and the caller hands ``dds_bytes`` to Blender's DDS loader instead.
+    ``rgba`` stays None and the caller hands ``dds_bytes`` to Blender's DDS loader instead. With
+    ``all_faces`` a Crunch cube map keeps all six faces in ``dds_bytes`` (``rgba`` is face 0).
     """
     if len(raw) < 16:
         raise ValueError(f"Texture buffer too small ({len(raw)} bytes)")
@@ -112,7 +114,7 @@ def decode_texture_bytes(
         fourcc = payload[84:88].decode("latin1", errors="ignore").strip("\x00")
         fmt_name = f"DDS:{fourcc or 'RGBA'}"
     elif payload[:2] == b"Hx":
-        dds_bytes, _w, _h, crn_fmt = transcode_crn_to_dds(payload, crunch_exe=crunch_exe)
+        dds_bytes, _w, _h, crn_fmt = transcode_crn_to_dds(payload, crunch_exe=crunch_exe, all_faces=all_faces)
         fourcc = dds_bytes[84:88].decode("latin1", errors="ignore")
         fmt_name = f"CRN:{fourcc}"
     else:

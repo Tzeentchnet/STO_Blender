@@ -192,8 +192,10 @@ class GraphTranslator:
         load_image: Callable[[str], object],
         tint_colors: Optional[Sequence[Tuple[float, float, float, float]]] = None,
         fps: float = 30.0,
+        load_env: Optional[Callable[[str], Optional[Tuple[object, str]]]] = None,
     ) -> None:
         self.mat = mat
+        self.load_env = load_env
         self.graph = graph
         self.nodes = mat.node_tree.nodes
         self.links = mat.node_tree.links
@@ -544,6 +546,23 @@ class GraphTranslator:
         lit = self.inp(op, "LitColor", 3).xyz()
         unlit = self.inp(op, "UnlitColor", 3).xyz() if self.connected(op, "UnlitColor") else ZERO
 
+        # Reflection weights (output.phl): reflection_weight = RW * (1 - RAP) blends the albedo towards
+        # albedo * env; reflection_add_weight = RW * RAP adds env * weight on top.
+        rw = radd = None
+        env = None
+        if g.reflection != REFLECTION_NONE and self.connected(op, "ReflectionWeight"):
+            rw_in = self.comp(self.inp(op, "ReflectionWeight", 1), 0)
+            rap = self.flt("MINIMUM", self.flt("MAXIMUM", self.comp(self.inp(op, "ReflectionAddPercent", 1), 0), 0.0), 1.0)
+            rw = self.flt("MULTIPLY", rw_in, self.flt("SUBTRACT", 1.0, rap), clamp=True)
+            radd = self.flt("MULTIPLY", rw_in, rap, clamp=True)
+            env = self.reflection_env(op)
+        if env is not None:
+            # The material's own cube map / sphere map, applied as the game does.
+            if not (_is_const(rw) and rw == 0.0):
+                lit = self.vec("MULTIPLY", lit, self.vec("MULTIPLY_ADD", self.vec("SUBTRACT", env, (1.0, 1.0, 1.0)), self.splat3(rw), (1.0, 1.0, 1.0)))
+            if not (_is_const(radd) and radd == 0.0):
+                unlit = self.vec("MULTIPLY_ADD", env, self.splat3(radd), unlit)
+
         # Alpha: blended, cut out at AlphaRef (step), or opaque (OPAQUE when Alpha is a constant).
         alpha = None
         if self.connected(op, "Alpha"):
@@ -615,14 +634,10 @@ class GraphTranslator:
         rough = self.flt("POWER", self.flt("DIVIDE", 2.0, self.flt("ADD", power, 2.0)), 0.25)
         self._set(bsdf.inputs["Roughness"], self.flt("MAXIMUM", rough, 0.3) if not _is_const(rough) else max(0.3, rough))
 
-        # Reflection (output.phl): reflection_weight = RW * (1 - RAP) blends albedo towards albedo * env,
-        # like a metal tinted by the albedo -> Metallic. reflection_add_weight = RW * RAP adds env * weight
-        # on top, untinted and without Fresnel -> a clear coat whose F0 equals that weight.
-        if g.reflection != REFLECTION_NONE and self.connected(op, "ReflectionWeight"):
-            rw_in = self.comp(self.inp(op, "ReflectionWeight", 1), 0)
-            rap = self.flt("MINIMUM", self.flt("MAXIMUM", self.comp(self.inp(op, "ReflectionAddPercent", 1), 0), 0.0), 1.0)
-            rw = self.flt("MULTIPLY", rw_in, self.flt("SUBTRACT", 1.0, rap), clamp=True)
-            radd = self.flt("MULTIPLY", rw_in, rap, clamp=True)
+        # Reflection of Blender's world (``0_from_sky_file``, the sky): reflection_weight tints the
+        # reflection by the albedo, like a metal -> Metallic. reflection_add_weight adds it untinted and
+        # without Fresnel -> a clear coat whose F0 equals that weight.
+        if rw is not None and env is None:
             if not (_is_const(rw) and rw == 0.0):
                 self._set(bsdf.inputs["Metallic"], rw)
             if not (_is_const(radd) and radd == 0.0):
@@ -634,6 +649,40 @@ class GraphTranslator:
                 bias = self.comp(self.inp(op, "ReflectionMIPBias", 1), 0)
                 # mip bias 0 = sharp mirror; ~10 = fully blurred
                 self._set(bsdf.inputs["Coat Roughness"], self.flt("MULTIPLY", bias, 0.08, clamp=True))
+
+    def reflection_env(self, op: GraphOp):
+        """The material's own reflection map times ``ReflectionColorMask`` (raw texels), or None.
+
+        ``GetSkyReflectionSample`` (``ps_inc.hlsl``): a cube map is looked up with the world-space
+        reflection vector; a sphere map at ``R_view.xy * (0.5, -0.5) + (0.5, -0.5)`` (with the V flip,
+        Blender UV ``0.5 + 0.5 * R_view.xy``). ``0_from_sky_file`` (the sky) gives None.
+        """
+        name = op.texture("ReflectionTexture")
+        low = (name or "").strip().lower()
+        if self.load_env is None or not low or low == "0_from_sky_file":
+            return None
+        res = self.load_env(name)
+        if not res:
+            return None
+        img, kind = res
+        refl = self._new("ShaderNodeTexCoord").outputs["Reflection"]
+        if kind == "cube":
+            node = self._new("ShaderNodeTexEnvironment", f"{name} (cube map)")
+            node.image = img
+            self._link(refl, node.inputs["Vector"])
+        else:
+            vt = self._new("ShaderNodeVectorTransform", "reflection (camera space)")
+            vt.vector_type = "VECTOR"
+            vt.convert_from = "WORLD"
+            vt.convert_to = "CAMERA"
+            self._link(refl, vt.inputs["Vector"])
+            uv = self.vec("MULTIPLY_ADD", vt.outputs["Vector"], (0.5, 0.5, 0.0), (0.5, 0.5, 0.0))
+            node = self._new("ShaderNodeTexImage", f"{name} (sphere map)")
+            node.image = img
+            node.extension = "REPEAT"
+            self._link(uv, node.inputs["Vector"])
+        mask = self.inp(op, "ReflectionColorMask", 3).xyz()
+        return self.vec("MULTIPLY", node.outputs["Color"], mask)
 
     def _max3(self, xyz):
         if _is_const(xyz):
@@ -1210,6 +1259,7 @@ def build_graph_material(
     load_image: Callable[[str], object],
     tint_colors: Optional[Sequence[Tuple[float, float, float, float]]] = None,
     fps: float = 30.0,
+    load_env: Optional[Callable[[str], Optional[Tuple[object, str]]]] = None,
 ) -> List[str]:
     """Fill ``mat`` (a fresh node material) from ``graph``. Returns op types that were approximated."""
     nt = mat.node_tree
@@ -1220,7 +1270,7 @@ def build_graph_material(
     nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
     bsdf.inputs["Roughness"].default_value = 0.67  # default exponent 0.0625 (power 8)
 
-    tr = GraphTranslator(mat, graph, load_image=load_image, tint_colors=tint_colors, fps=fps)
+    tr = GraphTranslator(mat, graph, load_image=load_image, tint_colors=tint_colors, fps=fps, load_env=load_env)
     tr.build_output(bsdf, out_node)
 
     # Drop nodes that ended up unused (e.g. a cached separate whose consumer was folded away).

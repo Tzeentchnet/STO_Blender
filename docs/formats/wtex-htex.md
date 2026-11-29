@@ -93,4 +93,6 @@ Images are reused across imports by `sto_source_path` plus a version stamp (`_ST
 
 ## Not implemented
 
-The `.wtex` header fields, mip levels beyond 0, cubemaps and array textures are not implemented. See the [Roadmap](../ROADMAP.md#textures-wtex--htex--crn).
+**Cube maps.** A Crunch cube map (header `faces = 6`) stores its faces one after another in each level's stream, with the delta-coding state carried across faces (as in crnlib). `transcode_crn_to_dds(..., all_faces=True)` (and `decode_texture_bytes(..., all_faces=True)`) writes all six as a DDS cube map (`DDSCAPS2_CUBEMAP`, faces `+X −X +Y −Y +Z −Z`). `decode_dds_cube_faces` reads them back. By default only face 0 is written, which is what every non-reflection use loads. Reflection cube maps are 128 × 128 per face.
+
+The `.wtex` header fields, mip levels beyond 0 and array textures are not implemented. See the [Roadmap](../ROADMAP.md#textures-wtex--htex--crn).

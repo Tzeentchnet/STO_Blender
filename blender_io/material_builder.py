@@ -10,12 +10,12 @@ from ..core.hogg import StoVfs
 from ..core.material_db import MaterialGraph
 from ..core.materials import MaterialTextureSet, StoMaterialResolver
 from .shader_graph_builder import build_graph_material
-from .texture_loader import load_vfs_texture
+from .texture_loader import load_vfs_environment, load_vfs_texture
 
 _LOG = logging.getLogger(__name__)
 
 
-_STO_MATERIAL_VERSION = 10
+_STO_MATERIAL_VERSION = 11
 
 
 def _srgb_u8_to_linear_rgba(rgba_u8: Tuple[int, int, int, int]) -> Tuple[float, float, float, float]:
@@ -574,6 +574,18 @@ def _build_from_graph(
             _LOG.warning("Failed to load STO texture %s: %s", vpath, exc)
             return None
 
+    def load_env(tex_name: str):
+        vpath = vfs.resolve_texture_path(tex_name.strip().lower(), prefer_htex=prefer_htex)
+        if vpath is None:
+            return None
+        try:
+            return load_vfs_environment(
+                vfs, vpath, pack_into_blend=pack_textures, crunch_exe=crunch_exe, session_cache=tex_cache
+            )
+        except Exception as exc:  # noqa: BLE001 - a broken map falls back to Blender's world
+            _LOG.warning("Failed to load STO reflection map %s: %s", vpath, exc)
+            return None
+
     # Costume colours are 8-bit; the graph works on raw (gamma-space) values, so no linearisation.
     colors = [tuple(c / 255.0 for c in q) for q in (tint_colors or ())]
     if skin_color is not None and "skin" in graph.template.lower():
@@ -584,7 +596,7 @@ def _build_from_graph(
     except Exception:  # noqa: BLE001
         fps = 30.0
     try:
-        approx = build_graph_material(mat, graph, load_image=load_image, tint_colors=colors, fps=fps)
+        approx = build_graph_material(mat, graph, load_image=load_image, tint_colors=colors, fps=fps, load_env=load_env)
     except Exception as exc:  # noqa: BLE001 - fall back to the channel builder
         _LOG.warning("Shader graph of %s (%s) could not be built: %s", graph.material, graph.template, exc)
         mat.node_tree.nodes.clear()

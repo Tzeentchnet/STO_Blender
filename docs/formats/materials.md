@@ -65,14 +65,18 @@ Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `
 | `Alpha` | Alpha. `step(AlphaRef)` cut-out (dithered); soft for `Transparent` / `Additive` / `Decal` materials (decals dithered, the others blended). Unconnected, or a constant ≥ `AlphaRef`: opaque |
 | `SpecularValue × SpecularColor` | Specular IOR Level = value × brightest channel (1 = F0 0.08). Specular Tint = colour / brightest channel |
 | `SpecularExponent` | Roughness = `(2 / (power + 2))^¼`, at least 0.3 |
-| `refl_weight` | Metallic (reflection tinted by the albedo) |
-| `refl_add_weight` | Coat at weight 1. Coat IOR = `(1 + √w) / (1 − √w)`, so its F0 equals the weight. Coat Roughness = `ReflectionMIPBias × 0.08` |
+| `refl_weight`, sky reflection | Metallic (reflection tinted by the albedo) |
+| `refl_add_weight`, sky reflection | Coat at weight 1. Coat IOR = `(1 + √w) / (1 − √w)`, so its F0 equals the weight. Coat Roughness = `ReflectionMIPBias × 0.08` |
+| `refl_weight` / `refl_add_weight`, the material's own map | `LitColor × lerp(1, env, refl_weight)` and `UnlitColor + env × refl_add_weight`, with `env = map × ReflectionColorMask` (below) |
 | `Normal` | Normal Map (tangent space, `UVMap`), green channel as stored |
 | `Additive` / `Unlit` materials | Emission only (additive adds a Transparent BSDF) |
 
 Engine inputs:
 
 * `Time` is a Value node driven by `frame / fps`, so `TexScrollScale`, `Scroll` and `TexCellScroll` materials animate.
+* Reflection maps (`GetSkyReflectionSample` in `ps_inc.hlsl`). 97 materials' own maps are used directly (`load_vfs_environment`):
+  * **Cube maps** (`*_cube`, 48 maps): the Crunch transcoder keeps all six faces, and `cube_to_equirect` (`core/dds.py`) resamples them to an equirect image in Blender's axes. A Blender direction `(x, y, z)` is the game direction `(x, z, −y)`. An Environment Texture node samples it with the world-space Reflection vector.
+  * **Sphere maps** (`*_spheremap`, 46 maps): the game samples `R_view.xy × (0.5, −0.5) + (0.5, −0.5)` with the view-space reflection vector. In Blender that is the camera-space Reflection vector at UV `0.5 + 0.5 × R.xy` (V flipped), like a matcap.
 * `Oscillator`, `TexRotate` and `TimeGradient` inputs (`OscillatorValue`, `RotationMatrix`, `FadeValue`) are computed by the client on the CPU each frame (`setupDynamicConstants` in `gfxmaterialsopt.cpp`). The importer rebuilds them from the op's own inputs:
   * `Oscillator` = `Amplitude × sin(Time × Frequency + Phase)`. Many lights store `Amplitude 0`, which makes them steady.
   * `TexRotate`: angle = `RotationRate × Time` when the rate is not 0, else `Rotation × 2π`. `RotationMatrix = (cos·sx, −sin·sx, sin·sy, cos·sy)` with `Scale = (sx, sy)`.
@@ -91,7 +95,7 @@ Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when
 * Refraction, screen colour, deferred decals, atmospheric scattering, parallax and function calls pass their main input through. Water relies on refraction and screen colour, so it renders dark.
 * `TexCellScroll` shows frames without the cross-fade.
 * The HSL adjustment of `ColorTint4HSL_*` (`tintHSLtoHSV` in `utils_inc.hlsl`) is skipped. This is exact for every shipped material: all 372 use `ColorTint4HSL_Replace` with `Hue0`, `Saturation0` and `Luminance0` wired to zero `Vector3` ops, and with zero shifts the HSV → HSL → HSV round trip returns the diffuse unchanged.
-* Environment reflections use Blender's world, not the material's `ReflectionTexture` (`0_from_sky_file` for most materials).
+* Reflections of the sky (`ReflectionTexture = 0_from_sky_file`, 6,803 materials) use Blender's world. Material maps ignore `ReflectionMIPBias` (no blur), and `HDRRangeDecompress` (a sky exposure factor) is taken as 1.
 
 All 611 templates in use build headless in Blender 5.2 without errors (one material per template).
 

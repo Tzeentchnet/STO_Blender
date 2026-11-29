@@ -105,6 +105,76 @@ def decode_dds(dds: bytes) -> np.ndarray:
     return _decode_uncompressed(payload, info)
 
 
+_DDSCAPS2_CUBEMAP = 0x200
+
+
+def _level_bytes(info: DdsInfo, w: int, h: int) -> int:
+    if info.fourcc:
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * (8 if info.fourcc == "DXT1" else 16)
+    return w * h * (info.bit_count // 8)
+
+
+def decode_dds_cube_faces(dds: bytes) -> list:
+    """Top mip level of each cube face (``+X -X +Y -Y +Z -Z``), as RGBA float32 (H, W, 4) arrays.
+
+    A DDS that is not a cube map gives a one-element list.
+    """
+    info = parse_dds_header(dds)
+    caps2 = struct.unpack_from("<I", dds, 112)[0]
+    if not caps2 & _DDSCAPS2_CUBEMAP:
+        return [decode_dds(dds)]
+    mips = max(1, struct.unpack_from("<I", dds, 28)[0])
+    stride = 0
+    w, h = info.width, info.height
+    for _ in range(mips):
+        stride += _level_bytes(info, w, h)
+        w, h = max(1, w // 2), max(1, h // 2)
+    header = dds[: info.data_offset]
+    faces = []
+    for f in range(6):
+        start = info.data_offset + f * stride
+        faces.append(decode_dds(header + dds[start : start + stride]))
+    return faces
+
+
+def cube_to_equirect(faces, width: int = 512) -> np.ndarray:
+    """Resample D3D cube faces (``+X -X +Y -Y +Z -Z``) to an equirect image (H = W / 2, top row first).
+
+    Directions follow Blender's Environment Texture (``u = atan2(y, -x) / 2π + 0.5``,
+    ``v = atan2(z, hypot(x, y)) / π + 0.5``) in Blender space; a Blender direction ``(x, y, z)`` is the
+    game direction ``(x, z, -y)`` (the inverse of the importer's ``(x, y, z) -> (x, -z, y)``).
+    Nearest-texel sampling.
+    """
+    height = width // 2
+    u = (np.arange(width, dtype=np.float32) + 0.5) / width
+    v = 1.0 - (np.arange(height, dtype=np.float32) + 0.5) / height  # top row = up
+    phi = (u - 0.5) * 2.0 * np.pi
+    theta = (v - 0.5) * np.pi
+    ct = np.cos(theta)[:, None]
+    bx = -ct * np.cos(phi)[None, :]
+    by = ct * np.sin(phi)[None, :]
+    bz = np.broadcast_to(np.sin(theta)[:, None], bx.shape)
+    gx, gy, gz = bx, bz, -by  # game direction
+    ax, ay, az = np.abs(gx), np.abs(gy), np.abs(gz)
+    face = np.where((ax >= ay) & (ax >= az), np.where(gx > 0, 0, 1), np.where(ay >= az, np.where(gy > 0, 2, 3), np.where(gz > 0, 4, 5)))
+    ma = np.choose(face, [ax, ax, ay, ay, az, az])
+    sc = np.choose(face, [-gz, gz, gx, gx, gx, -gx])
+    tc = np.choose(face, [-gy, -gy, gz, -gz, -gy, -gy])
+    s = (sc / ma + 1.0) * 0.5
+    t = (tc / ma + 1.0) * 0.5
+    out = np.empty((height, width, 4), dtype=np.float32)
+    for f in range(6):
+        m = face == f
+        if not m.any():
+            continue
+        img = faces[f]
+        fh, fw = img.shape[:2]
+        xi = np.clip((s[m] * fw).astype(np.int64), 0, fw - 1)
+        yi = np.clip((t[m] * fh).astype(np.int64), 0, fh - 1)
+        out[m] = img[yi, xi]
+    return out
+
+
 # ---------------------------------------------------------------------------------------------
 # Block-compressed formats (vectorized; one row of 4x4 blocks per axis)
 # ---------------------------------------------------------------------------------------------

@@ -178,3 +178,37 @@ def test_live_numpy_decoder_on_every_container_kind():
             assert float(tex.rgba.std()) > 0.01
     finally:
         vfs.close()
+
+
+def test_cube_to_equirect_axes():
+    from STO_Blender.core.dds import cube_to_equirect
+
+    # One flat colour per D3D face (+X -X +Y -Y +Z -Z), encoded in red.
+    faces = [np.full((4, 4, 4), (i / 10.0, 0.0, 0.0, 1.0), dtype=np.float32) for i in range(6)]
+    eq = cube_to_equirect(faces, 64)
+    assert eq.shape == (32, 64, 4)
+
+    def face_at(u, v):  # Blender Environment Texture coordinates, v = 1 at the top row
+        return round(float(eq[min(31, int((1.0 - v) * 32)), min(63, int(u * 64)), 0]) * 10)
+
+    # Blender (x, y, z) is the game direction (x, z, -y): up (+Z) is the game's +Y face.
+    assert face_at(0.3, 0.99) == 2 and face_at(0.3, 0.01) == 3
+    assert face_at(0.999, 0.5) == 0  # Blender +X (u = 1) -> game +X
+    assert face_at(0.5, 0.5) == 1  # Blender -X -> game -X
+    assert face_at(0.75, 0.5) == 5  # Blender +Y -> game -Z
+    assert face_at(0.25, 0.5) == 4  # Blender -Y -> game +Z
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_crunch_cube_map_all_faces():
+    from STO_Blender.core.dds import decode_dds_cube_faces
+
+    vfs = StoVfs(PIGGS_DIR)
+    raw = vfs.read_bytes(vfs.resolve_texture_path("chrome_cube"))
+    one = decode_texture_bytes(raw, "chrome_cube", decode_pixels=False)
+    six = decode_texture_bytes(raw, "chrome_cube", decode_pixels=False, all_faces=True)
+    faces = decode_dds_cube_faces(six.dds_bytes)
+    assert len(faces) == 6 and len(decode_dds_cube_faces(one.dds_bytes)) == 1
+    assert np.array_equal(faces[0], decode_dds(one.dds_bytes))
+    assert all(f.shape == faces[0].shape for f in faces)
+    assert len({round(float(f[..., :3].mean()), 3) for f in faces}) > 1  # distinct faces, not six copies
