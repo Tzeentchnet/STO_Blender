@@ -89,7 +89,8 @@ Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when
 * `DepthFade*` gives 1 and `CameraDist` gives 0.
 * `FresnelTerm_Advanced` uses the geometry normal; `Sphericalcoordsvs` uses the camera-space normal.
 * Refraction, screen colour, deferred decals, atmospheric scattering, parallax and function calls pass their main input through. Water relies on refraction and screen colour, so it renders dark.
-* The HSL adjustment of `ColorTint4HSL_*` is skipped, and `TexCellScroll` shows frames without the cross-fade.
+* `TexCellScroll` shows frames without the cross-fade.
+* The HSL adjustment of `ColorTint4HSL_*` (`tintHSLtoHSV` in `utils_inc.hlsl`) is skipped. This is exact for every shipped material: all 372 use `ColorTint4HSL_Replace` with `Hue0`, `Saturation0` and `Luminance0` wired to zero `Vector3` ops, and with zero shifts the HSV → HSL → HSV round trip returns the diffuse unchanged.
 * Environment reflections use Blender's world, not the material's `ReflectionTexture` (`0_from_sky_file` for most materials).
 
 All 611 templates in use build headless in Blender 5.2 without errors (one material per template).
