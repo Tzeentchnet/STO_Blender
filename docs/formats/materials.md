@@ -92,7 +92,8 @@ Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when
 
 * `DepthFade*` gives 1 and `CameraDist` gives 0.
 * `FresnelTerm_Advanced` uses the geometry normal; `Sphericalcoordsvs` uses the camera-space normal.
-* Refraction, screen colour, deferred decals, atmospheric scattering, parallax and function calls pass their main input through. Water relies on refraction and screen colour, so it renders dark.
+* **Colour behind the surface.** `Refract`, `RefractAndFade`, `ScreenColor` and `ScreenColorBlurred` sample the screen. 818 materials use them (water, liquids, glass, refraction effects), mostly as unlit colour on an opaque surface (622 feed only `UnlitColor`). The importer builds the outputs twice, with the screen colour at 0 and at 1. In practice they are linear in it (`A + B × screen`), so the material is built from `A`, and a Transparent BSDF of colour `B` is added to its surface. Such materials render Blended, because the game draws them after the opaque scene, and carry `sto_screen_transparency`. The refraction offset (`WaterRefract`, the normal-based skew) is not reproduced: what is behind shows undistorted.
+* Deferred decals, atmospheric scattering, parallax and function calls pass their main input through.
 * `TexCellScroll` shows frames without the cross-fade.
 * The HSL adjustment of `ColorTint4HSL_*` (`tintHSLtoHSV` in `utils_inc.hlsl`) is skipped. This is exact for every shipped material: all 372 use `ColorTint4HSL_Replace` with `Hue0`, `Saturation0` and `Luminance0` wired to zero `Vector3` ops, and with zero shifts the HSV → HSL → HSV round trip returns the diffuse unchanged.
 * Reflections of the sky (`ReflectionTexture = 0_from_sky_file`, 6,803 materials) use Blender's world. Material maps ignore `ReflectionMIPBias` (no blur), and `HDRRangeDecompress` (a sky exposure factor) is taken as 1.

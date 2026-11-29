@@ -15,7 +15,7 @@ from .texture_loader import load_vfs_environment, load_vfs_texture
 _LOG = logging.getLogger(__name__)
 
 
-_STO_MATERIAL_VERSION = 11
+_STO_MATERIAL_VERSION = 12
 
 
 def _srgb_u8_to_linear_rgba(rgba_u8: Tuple[int, int, int, int]) -> Tuple[float, float, float, float]:

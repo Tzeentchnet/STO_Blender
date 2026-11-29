@@ -193,9 +193,12 @@ class GraphTranslator:
         tint_colors: Optional[Sequence[Tuple[float, float, float, float]]] = None,
         fps: float = 30.0,
         load_env: Optional[Callable[[str], Optional[Tuple[object, str]]]] = None,
+        screen_value: float = 0.0,
     ) -> None:
         self.mat = mat
         self.load_env = load_env
+        self.screen_value = float(screen_value)  # what the SCREEN_COLOR_OPS return
+        self._colours = None
         self.graph = graph
         self.nodes = mat.node_tree.nodes
         self.links = mat.node_tree.links
@@ -529,20 +532,17 @@ class GraphTranslator:
 
     # -- Output ----------------------------------------------------------------------------------
 
-    def build_output(self, bsdf, out_node) -> None:
+    def colour_outputs(self):
+        """``(LitColor, UnlitColor, refl_weight, refl_add_weight, env)`` of the Output op, raw values.
+
+        The material's own reflection map (``env``) is already applied to the two colours, as
+        ``output.phl`` does. ``refl_weight`` / ``refl_add_weight`` are None without reflection.
+        Built once and cached.
+        """
+        if self._colours is not None:
+            return self._colours
         g = self.graph
         op = g.output_op
-        if op is None:
-            return
-
-        def gamma(xyz):
-            if _is_const(xyz):
-                return tuple(max(0.0, c) ** GAMMA for c in xyz)
-            n = self._new("ShaderNodeGamma", "to linear")
-            self._link(xyz, n.inputs["Color"])
-            n.inputs["Gamma"].default_value = GAMMA
-            return n.outputs["Color"]
-
         lit = self.inp(op, "LitColor", 3).xyz()
         unlit = self.inp(op, "UnlitColor", 3).xyz() if self.connected(op, "UnlitColor") else ZERO
 
@@ -562,6 +562,24 @@ class GraphTranslator:
                 lit = self.vec("MULTIPLY", lit, self.vec("MULTIPLY_ADD", self.vec("SUBTRACT", env, (1.0, 1.0, 1.0)), self.splat3(rw), (1.0, 1.0, 1.0)))
             if not (_is_const(radd) and radd == 0.0):
                 unlit = self.vec("MULTIPLY_ADD", env, self.splat3(radd), unlit)
+        self._colours = (lit, unlit, rw, radd, env)
+        return self._colours
+
+    def build_output(self, bsdf, out_node) -> None:
+        g = self.graph
+        op = g.output_op
+        if op is None:
+            return
+
+        def gamma(xyz):
+            if _is_const(xyz):
+                return tuple(max(0.0, c) ** GAMMA for c in xyz)
+            n = self._new("ShaderNodeGamma", "to linear")
+            self._link(xyz, n.inputs["Color"])
+            n.inputs["Gamma"].default_value = GAMMA
+            return n.outputs["Color"]
+
+        lit, unlit, rw, radd, env = self.colour_outputs()
 
         # Alpha: blended, cut out at AlphaRef (step), or opaque (OPAQUE when Alpha is a constant).
         alpha = None
@@ -1216,9 +1234,23 @@ def _sphericalcoordsvs(t, op, out):
 
 
 # Screen-space / depth / camera ops have no Blender equivalent: neutral values.
-@_op("depthfadeweight", "depthfade", "alphaplanefade", "waterdepthfade", "refractandfade")
+@_op("depthfadeweight", "depthfade", "alphaplanefade", "waterdepthfade")
 def _depthfade(t, op, out):
     return Val.splat(1.0)
+
+
+# Ops that read the colour behind the surface. They return the translator's ``screen_value``; the
+# material is built at 0 and the difference to 1 becomes transparency (``_add_screen_transparency``).
+SCREEN_COLOR_OPS = ("refract", "refractandfade", "screencolor", "screencolorblurred")
+
+
+@_op(*SCREEN_COLOR_OPS)
+def _screencolor(t, op, out):
+    if out == "depthfaderesult":  # RefractAndFade's depth fade
+        return Val.splat(1.0)
+    t.unsupported[op.op_type] += 1  # the refraction offset is not reproduced
+    s = t.screen_value
+    return Val((s, s, s), 1.0)
 
 
 @_op("cameradist")
@@ -1229,6 +1261,50 @@ def _cameradist(t, op, out):
 # ---------------------------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------------------------
+
+
+def _add_screen_transparency(mat, graph: MaterialGraph, tr: GraphTranslator, out_node, **kwargs) -> None:
+    """See-through surfaces: the part of the output that is the colour behind the surface.
+
+    Screen-colour ops (refraction, water) show what is behind the surface, mostly as unlit colour on
+    an opaque surface. The outputs are in practice linear in that colour (``A + B * screen``): ``tr``
+    built them with screen = 0 (``A``), and a second pass with screen = 1 gives ``A + B``. ``B``
+    becomes a Transparent BSDF added to the surface. The refraction offset is not reproduced.
+    """
+    if graph.additive or graph.output_op is None:
+        return
+    if not any(o.op_type in SCREEN_COLOR_OPS for o in graph.ops.values()):
+        return
+    lit0, unlit0 = tr.colour_outputs()[:2]
+    tr1 = GraphTranslator(mat, graph, screen_value=1.0, **kwargs)
+    # Engine inputs and texture samples do not depend on the screen colour: share those nodes.
+    tr1._uv, tr1._img_nodes, tr1._sep = tr._uv, tr._img_nodes, tr._sep
+    tr1._time, tr1._color0 = tr._time, tr._color0
+    lit1, unlit1 = tr1.colour_outputs()[:2]
+    diff = tr.vec("ADD", tr.vec("SUBTRACT", unlit1, unlit0), tr.vec("SUBTRACT", lit1, lit0))
+    diff = tr.vec("MINIMUM", tr.vec("MAXIMUM", diff, ZERO), (1.0, 1.0, 1.0))
+    if _is_const(diff):
+        if max(diff) <= 0.0:
+            return
+        col = tuple(c**GAMMA for c in diff)
+    else:
+        gam = tr._new("ShaderNodeGamma", "to linear")
+        tr._link(diff, gam.inputs["Color"])
+        gam.inputs["Gamma"].default_value = GAMMA
+        col = gam.outputs["Color"]
+    links = out_node.inputs["Surface"].links
+    if not links:
+        return
+    surface = links[0].from_socket
+    transp = tr._new("ShaderNodeBsdfTransparent", "colour behind the surface")
+    tr._set(transp.inputs["Color"], col)
+    add = tr._new("ShaderNodeAddShader")
+    tr._link(surface, add.inputs[0])
+    tr._link(transp.outputs[0], add.inputs[1])
+    tr._link(add.outputs[0], out_node.inputs["Surface"])
+    mat["sto_screen_transparency"] = True
+    # The game draws these after the opaque scene (they read the screen): blended, not dithered.
+    tr._set_render_method(blended=True)
 
 
 def _layout(nodes, out_node) -> None:
@@ -1272,6 +1348,7 @@ def build_graph_material(
 
     tr = GraphTranslator(mat, graph, load_image=load_image, tint_colors=tint_colors, fps=fps, load_env=load_env)
     tr.build_output(bsdf, out_node)
+    _add_screen_transparency(mat, graph, tr, out_node, load_image=load_image, tint_colors=tint_colors, fps=fps, load_env=load_env)
 
     # Drop nodes that ended up unused (e.g. a cached separate whose consumer was folded away).
     used = {out_node.name}
