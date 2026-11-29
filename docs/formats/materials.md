@@ -62,7 +62,7 @@ Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `
 |---|---|
 | `LitColor` | Base Color, through Gamma 2.2 |
 | `UnlitColor` | Emission Color (Gamma 2.2), strength 1 |
-| `Alpha` | Alpha. `step(AlphaRef)` cut-out (dithered); soft for `Transparent` / `Additive` / `Decal` materials (decals dithered, the others blended). Unconnected, or a constant ≥ `AlphaRef`: opaque |
+| `Alpha` | Alpha. `step(AlphaRef)` cut-out (dithered); soft for `Transparent` / `Additive` / `Decal` materials (all blended). Unconnected, or a constant ≥ `AlphaRef`: opaque |
 | `SpecularValue × SpecularColor` | Specular IOR Level = value × brightest channel (1 = F0 0.08). Specular Tint = colour / brightest channel |
 | `SpecularExponent` | Roughness = `(2 / (power + 2))^¼`, at least 0.3 |
 | `refl_weight`, sky reflection | Metallic (reflection tinted by the albedo) |
@@ -70,6 +70,8 @@ Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `
 | `refl_weight` / `refl_add_weight`, the material's own map | `LitColor × lerp(1, env, refl_weight)` and `UnlitColor + env × refl_add_weight`, with `env = map × ReflectionColorMask` (below) |
 | `Normal` | Normal Map (tangent space, `UVMap`), green channel as stored |
 | `Additive` / `Unlit` materials | Emission only (additive adds a Transparent BSDF) |
+
+> **Note: soft-alpha decals render Blended, not Dithered.** Ship window pods carry the `Decal` GfxFlag and a soft alpha gradient, as in the bridge glow of `Geo_Ship_Fed_Fc4_SaucerWinPods_Type2_2019` (material `Ship_Fed_Winpods_Typesovereign_2019`, template `Ship_Windows_Master_Template`). EEVEE's Dithered method draws partial alpha as a random per-pixel on/off pattern, so these glows looked grainy. The grain was worst in Material Preview and the viewport, which start at one sample. Blended draws the gradient smoothly, and it needs no sorting against the hull, because EEVEE draws Blended surfaces after the opaque ones and depth-tests them against those. EEVEE does sort Blended surfaces per object, not per face, so a decal overlapping another transparent object (glass, a shield bubble) could draw in the wrong order from some angles. Ships imported before this change keep Dithered: re-import them, or set *Material → Settings → Render Method* to **Blended**. Hard `AlphaRef` cut-outs still use Dithered, which is exact for 0/1 alpha.
 
 Engine inputs:
 

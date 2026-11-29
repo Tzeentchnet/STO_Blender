@@ -627,8 +627,10 @@ class GraphTranslator:
 
         if alpha is not None:
             self._set(bsdf.inputs["Alpha"], alpha)
-            # Decals sit on top of other geometry: dithered alpha needs no sorting against it.
-            self._set_render_method(blended=g.alpha_blended and not g.decal)
+            # Soft alpha (window pods and other decals included) is blended: dithered turns the glow
+            # gradients into per-pixel noise in EEVEE. Blended surfaces are drawn after, and depth-tested
+            # against, the opaque hull they sit on, so they need no sorting against it.
+            self._set_render_method(blended=g.alpha_blended)
 
         # Normal (tangent space, -1..1)
         if self.connected(op, "Normal"):
