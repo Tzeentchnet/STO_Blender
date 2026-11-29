@@ -15,9 +15,10 @@ Unlike the hand-decoded `.Bin` databases, these files are read with the engine's
 | `world_cells.info` | `WorldStreamingInfo`: layer names and bounds, cell size, bin CRCs, a further bit-packed block (not decoded) | layer names only |
 | `world_<layer>_entries.hogg` | Nested `.hogg` with one blob per cell: `d<cell_id>` = `WorldCellClientDataParsed`, `w<cell_id>` = `WorldCellWeldedDataParsed` | `d` only |
 | `world_cells.deps` | Text: material and other dependencies | — |
-| `terrain_default_models_<lod>.hogg` | Terrain tiles `x<i>_z<j>.mset` ("Terrain Tile" + "Terrain Tile Occlusion") | — (see Roadmap) |
-| `terrain_default_atlases_<lod>.hogg`, `terrain_default_atlases.bin`, `terrain_default_deps.bin` | Terrain texture atlases (`.atl`, `.color`) and their index | — |
-| `terrain_default_collision.hogg` | Terrain collision | — |
+| `terrain_<layer>_models_<lod>.hogg` | Terrain tiles `x<i>_z<j>.mset` ("Terrain Tile" / "Terrain Atlas"). See [Terrain](terrain.md). | ✅ |
+| `terrain_<layer>_atlases_<lod>.hogg` | Per-tile material sets (`.atl`) and tint colour maps (`.color`) | ✅ |
+| `terrain_<layer>_atlases.bin`, `terrain_<layer>_deps.bin` | Atlas tile index and source dependencies | — |
+| `terrain_<layer>_collision.hogg` | PhysX-cooked collision copies of the LOD 0 tiles | documented, not imported |
 | `map_snap.hogg` | Minimap tiles (`mapsnap_*.wtex`) | — |
 | `diffuseprobe_*.ldp`, `specularprobe_*.lsp`, `specularprobe_*_tex.hogg` | Baked light probes and probe cubemaps (`.ptex`) | — |
 
@@ -187,4 +188,4 @@ Recovered from `bitstream.c` / `structpack.c` in the client:
 
 ## Not imported (yet)
 
-Terrain, FX and sound playback (only markers are placed), collision, interaction costume parts, animated entries, spline deformation, vertex lighting/paint colours and probe cubemaps. See the [Roadmap](../ROADMAP.md#props-prefabs--maps).
+FX and sound playback (only markers are placed), collision, interaction costume parts, animated entries, spline deformation, vertex lighting/paint colours and probe cubemaps. See the [Roadmap](../ROADMAP.md#props-prefabs--maps).

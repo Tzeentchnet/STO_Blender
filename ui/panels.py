@@ -127,6 +127,16 @@ class StoImporterSceneProps(PropertyGroup):
         default=False,
         update=_on_filter_changed,
     )
+    max_prefab_instances: IntProperty(
+        name="Max Prefab Instances",
+        description=(
+            "Stop expanding an Object Library prefab after this many mesh instances (0 = unlimited). "
+            "The largest prefabs expand to about 12,000; a warning is shown when one is cut short"
+        ),
+        default=25000,
+        min=0,
+        soft_max=50000,
+    )
     skip_collision_meshes: BoolProperty(
         name="Skip Collision & Helper Meshes",
         description="Exclude collision proxies, Diffuse_Probes, and helper volumes in prefabs",
@@ -145,6 +155,31 @@ class StoImporterSceneProps(PropertyGroup):
             ("ALL", "All Layers", "Every layer, including cutscene, holoroom and event layers"),
         ],
         default="DEFAULT",
+    )
+    import_zone_terrain: BoolProperty(
+        name="Terrain",
+        description="Import the heightfield terrain of each imported layer as one mesh with its terrain materials",
+        default=True,
+    )
+    terrain_shading: EnumProperty(
+        name="Terrain Shading",
+        items=[
+            (
+                "LAYERED",
+                "Layered Materials",
+                "Blend each terrain material's tiling detail and normal textures, tinted by the colour map, "
+                "as the game's terrain shader does",
+            ),
+            ("COLOR_MAP", "Colour Map Only", "Show only the low-resolution baked colour map (lighter and faster)"),
+        ],
+        default="LAYERED",
+    )
+    terrain_lod: IntProperty(
+        name="Terrain LOD",
+        description="Terrain detail level: 0 = full detail, 3 = coarsest (each step halves the tile resolution)",
+        default=0,
+        min=0,
+        max=3,
     )
     import_zone_lights: BoolProperty(
         name="Lights",
@@ -393,6 +428,7 @@ class STO_PT_main_panel(Panel):
             pr_box = layout.box()
             pr_box.label(text="Prop & Prefab Options", icon="OUTLINER_COLLECTION")
             pr_box.prop(props, "skip_collision_meshes")
+            pr_box.prop(props, "max_prefab_instances")
             pr_box.prop(props, "import_skeleton")
             anim_row = pr_box.row()
             anim_row.enabled = props.import_skeleton
@@ -406,6 +442,7 @@ class STO_PT_main_panel(Panel):
             zn_box.label(text="Map / Zone Options", icon="WORLD")
             zn_box.prop(props, "zone_layers")
             col = zn_box.column(heading="Include", align=True)
+            col.prop(props, "import_zone_terrain")
             col.prop(props, "import_zone_lights")
             col.prop(props, "import_zone_volumes")
             col.prop(props, "import_zone_interactables")
@@ -414,6 +451,12 @@ class STO_PT_main_panel(Panel):
             hide_row = zn_box.row()
             hide_row.enabled = props.import_zone_volumes
             hide_row.prop(props, "hide_technical_volumes")
+            terr_row = zn_box.row()
+            terr_row.enabled = props.import_zone_terrain
+            terr_row.prop(props, "terrain_lod")
+            shade_row = zn_box.row()
+            shade_row.enabled = props.import_zone_terrain and props.import_materials
+            shade_row.prop(props, "terrain_shading", text="Shading")
             zn_box.prop(props, "max_zone_objects")
             zn_box.operator("sto.import_zone", text="Import Map", icon="IMPORT")
         elif props.browser_mode == "MODELS":

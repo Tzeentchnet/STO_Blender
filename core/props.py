@@ -62,6 +62,47 @@ class ObjlibInstanceNode:
     children: List["ObjlibInstanceNode"] = field(default_factory=list)
 
 
+# Defaults for Objlib tree expansion. The largest live prefab (a Shuttlebay wall kit)
+# expands to ~12,200 mesh instances and the deepest GroupDef chain is 17 levels, so both
+# defaults leave headroom while still guarding against runaway or corrupt data.
+DEFAULT_MAX_TREE_DEPTH = 64
+DEFAULT_MAX_TREE_INSTANCES = 25000
+
+
+@dataclass(slots=True)
+class ObjlibTreeStats:
+    """What one ``resolve_objlib_tree`` call expanded, and what it had to leave out."""
+
+    instances: int = 0
+    deepest_level: int = 0
+    max_instances: int = 0
+    max_depth: int = 0
+    # Mesh instances dropped because the instance cap was reached (best-effort count).
+    skipped_by_instance_limit: int = 0
+    # Child subtrees not expanded because they sat deeper than ``max_depth``.
+    skipped_by_depth_limit: int = 0
+    # References back into a GroupDef that was already being expanded (cyclic data).
+    cycles_skipped: int = 0
+
+    @property
+    def truncated(self) -> bool:
+        return self.skipped_by_instance_limit > 0 or self.skipped_by_depth_limit > 0
+
+    def summary(self) -> str:
+        parts = []
+        if self.skipped_by_instance_limit:
+            total = self.instances + self.skipped_by_instance_limit
+            parts.append(
+                f"instance limit {self.max_instances:,} reached: imported {self.instances:,} "
+                f"of ~{total:,} mesh instances"
+            )
+        if self.skipped_by_depth_limit:
+            parts.append(
+                f"depth limit {self.max_depth} reached: {self.skipped_by_depth_limit:,} nested group(s) skipped"
+            )
+        return "; ".join(parts)
+
+
 @dataclass(slots=True)
 class PropPartSpec:
     bone: str
@@ -514,14 +555,47 @@ class StoPropCatalog:
         uid: int,
         *,
         skip_collision: bool = True,
-        max_depth: int = 20,
-        max_instances: int = 3000,
+        max_depth: int = DEFAULT_MAX_TREE_DEPTH,
+        max_instances: int = DEFAULT_MAX_TREE_INSTANCES,
+        stats: Optional[ObjlibTreeStats] = None,
     ) -> Optional[ObjlibInstanceNode]:
-        """Expand an Objlib GroupDef into a transformed, material-swapped instance tree."""
+        """Expand an Objlib GroupDef into a transformed, material-swapped instance tree.
+
+        ``max_depth`` and ``max_instances`` bound the expansion; ``0`` (or less) means no
+        limit. Pass an ``ObjlibTreeStats`` as ``stats`` to learn whether, and how much,
+        the tree was truncated.
+        """
         self.ensure_loaded()
         groups = self._objlib_groups
-        instances_used = 0
+        if stats is None:
+            stats = ObjlibTreeStats()
+        stats.max_depth = max(0, max_depth)
+        stats.max_instances = max(0, max_instances)
+        depth_cap = max_depth if max_depth > 0 else None
+        inst_cap = max_instances if max_instances > 0 else None
         visiting: set[int] = set()
+        count_memo: Dict[int, int] = {}
+
+        def _subtree_meshes(g_uid: int, counting: set[int]) -> int:
+            """Mesh instances a GroupDef would expand to with no limits (memoized, cycle-safe)."""
+            cached = count_memo.get(g_uid)
+            if cached is not None:
+                return cached
+            gd = groups.get(g_uid)
+            if gd is None or g_uid in counting:
+                return 0
+            if skip_collision and is_collision_or_helper_name(gd.name, gd.model_name):
+                count_memo[g_uid] = 0
+                return 0
+            counting.add(g_uid)
+            total = 1 if gd.mset_path else 0
+            for ch in gd.children:
+                if skip_collision and is_collision_or_helper_name(ch.name):
+                    continue
+                total += _subtree_meshes(ch.child_uid, counting)
+            counting.discard(g_uid)
+            count_memo[g_uid] = total
+            return total
 
         def _build(
             cur_uid: int,
@@ -532,14 +606,21 @@ class StoPropCatalog:
             inherited_swaps: Dict[str, str],
             depth: int,
         ) -> Optional[ObjlibInstanceNode]:
-            nonlocal instances_used
-            if depth > max_depth or cur_uid in visiting or instances_used >= max_instances:
-                return None
             gd = groups.get(cur_uid)
             if gd is None:
                 return None
+            if cur_uid in visiting:
+                stats.cycles_skipped += 1
+                return None
             if skip_collision and is_collision_or_helper_name(node_name or gd.name, gd.model_name):
                 return None
+            if depth_cap is not None and depth > depth_cap:
+                stats.skipped_by_depth_limit += 1
+                return None
+            if inst_cap is not None and stats.instances >= inst_cap:
+                stats.skipped_by_instance_limit += _subtree_meshes(cur_uid, set())
+                return None
+            stats.deepest_level = max(stats.deepest_level, depth)
 
             merged_swaps = dict(inherited_swaps)
             if gd.material_swaps:
@@ -549,13 +630,11 @@ class StoPropCatalog:
                 skip_collision and is_collision_or_helper_name(gd.name, gd.model_name)
             )
             if has_self_mesh:
-                instances_used += 1
+                stats.instances += 1
 
             visiting.add(cur_uid)
             child_nodes: List[ObjlibInstanceNode] = []
             for ch in gd.children:
-                if instances_used >= max_instances:
-                    break
                 if skip_collision and is_collision_or_helper_name(ch.name):
                     continue
                 cnode = _build(

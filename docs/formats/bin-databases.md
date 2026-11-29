@@ -32,13 +32,27 @@ The decoded string list for a material is read by **position and content**:
 
 | Position / content | Meaning |
 |---|---|
-| `[0]` | Material name |
+| `[0]`, `[1]` | Source `.Material` path, material name |
 | `[2]` | **Shader template** name, e.g. `Character_Master_…`, `Standard_Translucent_Veryhigh`, `Multi_Scroll_Template_01`. Picks the [shader kind](materials.md#shader-kinds) and transparency. Template names containing `nocutout` / `noalphacutout` suppress alpha cut-out. |
 | A known **slot label** (`DiffuseMap`, `NormalMap`, `SpecularMap`, `Specex_Lumi_Alpha_Texture`, `LumiMap`, `ColorTint_Texture`, …) | Sets the slot for the **next** texture stem |
 | A string that is a known texture stem | A texture reference. Assigned to the pending slot, or classified by suffix. |
 | Strings containing `/`, `\`, `.` or a space | Skipped (paths, message keys) |
 
 The full slot-label table is in [Materials & textures](materials.md#slot-labels).
+
+The string list is **de-duplicated**: a string already in the list is not repeated. For example, a terrain material whose detail texture has the material's own name lists `DetailTexture` followed directly by the next input name.
+
+### Op-input values
+
+The string list is only the start of a record. `PackedStructBin.get_record_bits(name)` returns the whole record as one LSB-first bit stream. After `[3]` (the op name, e.g. `Terrainmaterial_Preview1`) the string list names the op's inputs in the order they are stored. Float inputs are stored from **bit 50** of the record, one entry per input:
+
+```
+13 bits   header; the first 10 bits (stream order) are always 1011101100
+repeat:   2-bit code 01, then f32 (LE)      one per component
+2 bits    code 00                           end of the input (no components = op default)
+```
+
+So a `Float 2` input such as `Scale = (7, 7)` takes 13 + 2 × 34 + 2 = 83 bits, and a default `Float 1` input takes 15. Texture inputs use a different, undecoded layout, so `decode_leading_float_inputs` ([`core/terrain.py`](../../core/terrain.py)) stops at the first non-float input. That covers terrain materials, where `Scale` is always preceded by nothing or by `SpecularExponent, SpecularValue`. It reads the `Scale` of all 270 `Terrainmaterial` records with every header matching. The op's input names, types and defaults are in the game's `shaders/operations/*.op` files.
 
 ## Costumematerial.Bin (CMAT)
 
@@ -221,7 +235,7 @@ tail ...                    model reference and material swaps (heuristic, below
 * `Encounters/UGC/…` scopes are excluded.
 * Category: **WEAPONS** if the scope is `Weapons/…` or the name starts with `wep_`. **PREFABS** if the group has children and ≥ 2 meshes. **ENVIRONMENT** otherwise.
 
-`resolve_objlib_tree` expands a group into an instance tree (max depth 20, max 3000 mesh instances, cycle-safe). Child transforms are converted as described in [Conventions](conventions.md#coordinate-system). Meshes that share the same `.mset`, model, LOD and swaps are instanced.
+`resolve_objlib_tree` expands a group into an instance tree. It is cycle-safe and bounded by a depth limit (default 64) and a mesh-instance limit (default 25,000, the **Max Prefab Instances** setting; 0 = unlimited). In the live data the largest prefab expands to about 12,200 instances and the deepest chain is 17 levels. An `ObjlibTreeStats` passed as `stats` reports how many instances were imported and how many were cut by either limit; the prop operator turns that into a warning, and the prefab's collection records it as `sto_tree_truncated` / `sto_tree_summary`. Child transforms are converted as described in [Conventions](conventions.md#coordinate-system). Meshes that share the same `.mset`, model, LOD and swaps are instanced.
 
 ## Dyncostume.Bin
 

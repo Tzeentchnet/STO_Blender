@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import py_compile
+import struct
 import sys
 import tomllib
 import types
@@ -55,6 +56,9 @@ class _FakeCollectionProp:
 
     def append(self, obj):
         self._items.append(obj)
+
+    def remove(self, obj):
+        self._items.remove(obj)
 
     def foreach_set(self, attr, arr):
         self._attrs[attr] = np.array(arr, copy=True)
@@ -314,7 +318,7 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
     rgba[:, :, 3] = 0.0
     tex = DecodedTexture(name="TestTex", width=8, height=8, rgba=rgba, dds_bytes=b"", format_name="CRN:DXT5")
     img = create_blender_image(tex, colorspace="sRGB", use_alpha=False, pack_into_blend=True)
-    assert img.get("sto_image_version") == 3
+    assert img.get("sto_image_version") == 4
     assert img.packed is True
     assert img.was_wiped is False
     assert img.file_format == "PNG"
@@ -328,11 +332,29 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
     rgba_nc[:, :, 3] = 0.25
     tex_nc = DecodedTexture(name="TestTexNC", width=4, height=4, rgba=rgba_nc, dds_bytes=b"", format_name="CRN:DXT5")
     img_nc = create_blender_image(tex_nc, colorspace="Non-Color", use_alpha=False, pack_into_blend=True)
-    assert img_nc.get("sto_image_version") == 3
+    assert img_nc.get("sto_image_version") == 4
     assert img_nc.colorspace_settings.name == "Non-Color"
     assert img_nc.packed is True
     assert img_nc.was_wiped is False
     assert np.isclose(img_nc.pixels.data.reshape(-1, 4)[:, 1].mean(), 0.75)
+
+    # DDS bytes without pixels: Blender's native loader is tried first. The fake Image cannot
+    # pack bytes, like Blender with a DDS it cannot read, so the NumPy decoder + PNG path is used.
+    from STO_Blender.core.wtex import decode_texture_bytes as _decode
+
+    blk = struct.pack("<HHI", 0xF800, 0xF800, 0)  # one solid red DXT1 block
+    hdr = bytearray(128)
+    hdr[:4] = b"DDS "
+    struct.pack_into("<2I", hdr, 12, 4, 4)
+    struct.pack_into("<I", hdr, 80, 4)
+    hdr[84:88] = b"DXT1"
+    tex_dds = _decode(bytes(hdr) + blk, name="Red_D", source_path="Red_D.wtex", decode_pixels=False)
+    assert tex_dds.rgba is None
+    img_dds = create_blender_image(tex_dds, colorspace="sRGB")
+    assert img_dds.packed is True and img_dds.file_format == "PNG"
+    assert len(images_col) == len(set(map(id, images_col)))  # the failed native image was removed
+    assert all(i.name != "Red_D" or i is img_dds for i in images_col)
+    assert np.allclose(img_dds.pixels.data.reshape(-1, 4)[:, :3].mean(0), (1, 0, 0))
 
     # 3. Material builder test: Glass enables Thin Wall, Winpods does NOT
     mat_glass = build_blender_material("Ship_Fed_Nacelle_Glass_26c", None)

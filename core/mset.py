@@ -87,7 +87,10 @@ def unpack_packdata_block(
     is_tris: bool = False,
     raw_dtype: str = "<f4",
 ) -> np.ndarray:
-    """Decode a single Cryptic PackData block using vectorized NumPy operations."""
+    """Decode a single Cryptic PackData block using vectorized NumPy operations.
+
+    ``is_tris`` is kept for callers; integer streams all decode the same way.
+    """
     if count == 0:
         return np.zeros((0, stride), dtype=np.float32 if is_float else np.int32)
 
@@ -157,8 +160,10 @@ def unpack_packdata_block(
         b4 = payload[o3[:, None] + _ARANGE_4]
         deltas_i[m3] = np.ascontiguousarray(b4).view("<i4").ravel().astype(np.int64)
 
-    if is_tris:
-        deltas_i += 1
+    # The packer stores every integer delta minus one (so runs of +1 triangle indices pack as code 0).
+    # This holds for all integer streams, not only triangles: every delta-coded colour, bone-weight
+    # and bone-index block checked (56 of them) drifts by -1 per element without it.
+    deltas_i += 1
 
     return np.cumsum(deltas_i.reshape(count, stride), axis=0).astype(np.int32)
 

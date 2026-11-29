@@ -13,7 +13,14 @@ from ..core.hogg import StoVfs
 from ..core.materials import StoMaterialResolver
 from ..core.modelheaders import StoModelHeaders
 from ..core.mset import MsetFile, parse_mset_bytes
-from ..core.props import ObjlibInstanceNode, PropEntry, StoPropCatalog
+from ..core.props import (
+    DEFAULT_MAX_TREE_DEPTH,
+    DEFAULT_MAX_TREE_INSTANCES,
+    ObjlibInstanceNode,
+    ObjlibTreeStats,
+    PropEntry,
+    StoPropCatalog,
+)
 from .character_assembler import assemble_rigged_costume
 from .material_builder import resolve_and_build_materials
 from .mesh_builder import build_blender_mesh
@@ -92,8 +99,17 @@ def import_prop(
     pack_textures: bool = True,
     crunch_exe: Optional[str] = None,
     skip_hidden: bool = True,
+    max_instances: int = DEFAULT_MAX_TREE_INSTANCES,
+    max_depth: int = DEFAULT_MAX_TREE_DEPTH,
+    tree_stats: Optional[ObjlibTreeStats] = None,
 ) -> Tuple[object, List[object]]:
-    """Import an STO Prop, Weapon, Prefab tree, or Animated Object into Blender."""
+    """Import an STO Prop, Weapon, Prefab tree, or Animated Object into Blender.
+
+    For Objlib prefabs, ``max_instances`` / ``max_depth`` bound the tree expansion
+    (``0`` = unlimited). Pass an ``ObjlibTreeStats`` as ``tree_stats`` to find out
+    whether the prefab was truncated; the result is also stored on the collection as
+    ``sto_tree_truncated`` / ``sto_tree_summary`` custom properties.
+    """
     if entry.source in ("dyncostume", "costume_prop"):
         parts, skel_path = catalog.resolve_animated_prop_parts(entry)
         if not parts:
@@ -125,13 +141,25 @@ def import_prop(
 
     import bpy
 
-    root_node = catalog.resolve_objlib_tree(entry.uid, skip_collision=skip_collision)
+    if tree_stats is None:
+        tree_stats = ObjlibTreeStats()
+    root_node = catalog.resolve_objlib_tree(
+        entry.uid,
+        skip_collision=skip_collision,
+        max_depth=max_depth,
+        max_instances=max_instances,
+        stats=tree_stats,
+    )
     if root_node is None:
         raise FileNotFoundError(f"No prop geometry found for '{entry.display_name}' ({entry.prop_id})")
 
     clean_name = re.sub(r"[^A-Za-z0-9_.\- ()]+", "_", entry.display_name).strip()
     col = bpy.data.collections.new(name=f"STO_Prop_{clean_name}"[:63])
     bpy.context.scene.collection.children.link(col)
+    col["sto_tree_instances"] = tree_stats.instances
+    col["sto_tree_truncated"] = tree_stats.truncated
+    if tree_stats.truncated:
+        col["sto_tree_summary"] = tree_stats.summary()
 
     mset_cache: Dict[str, MsetFile] = {}
     mesh_cache: Dict[Tuple[str, str, int, Tuple[Tuple[str, str], ...]], object] = {}

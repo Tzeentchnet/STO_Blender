@@ -1,45 +1,106 @@
-"""Direct in-memory Blender 5.2 Image texture loader (foreach_set + CHANNEL_PACKED + PNG pack)."""
+"""Blender 5.2 image loader for decoded STO textures, entirely in memory (no temp files).
+
+Two paths:
+
+* **Native DDS** (the normal case): the texture's DDS bytes are packed into a new Image and Blender's
+  own DDS reader decodes them. Nothing is decoded or re-encoded in Python, and the .blend keeps the
+  compact DDS (DXT1/DXT5) instead of a PNG. The pixels are read back once for the channel checks
+  below. Covers every format STO uses (DXT1/3/5, uncompressed RGB/RGBA/L8/A8, DX10 BC1/RGBA8).
+* **Generated** (fallback): when the pixels must change (two-channel normal maps get their Z rebuilt),
+  Blender cannot read the DDS, or the caller passes pixels without DDS bytes, the RGBA array is
+  written with ``foreach_set`` and packed as PNG.
+"""
 
 from __future__ import annotations
 
+import re
 from typing import Dict, Optional, Tuple
 
 import numpy as np
 
 from ..core.hogg import StoVfs
-from ..core.wtex import DecodedTexture, decode_texture_bytes
+from ..core.wtex import DecodedTexture, decode_texture_bytes, ensure_texture_pixels, set_texture_pixels
 
 
-_STO_IMAGE_VERSION = 3
+_STO_IMAGE_VERSION = 4
+_UNSAFE_FILE_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
-def create_blender_image(
-    tex: DecodedTexture,
-    *,
-    colorspace: str = "sRGB",
-    use_alpha: bool = False,
-    pack_into_blend: bool = True,
-    reuse_existing: bool = True,
-):
-    """Create (or reuse) a Blender Image directly in memory using foreach_set."""
-    import bpy
+def _find_cached(bpy, cache_key: str, colorspace: str, use_alpha: bool):
+    for existing in bpy.data.images:
+        if (
+            existing.get("sto_source_path") == cache_key
+            and existing.get("sto_image_version") == _STO_IMAGE_VERSION
+            and existing.get("sto_colorspace", colorspace) == colorspace
+            and existing.get("sto_use_alpha", use_alpha) == use_alpha
+            and existing.get("sto_has_gloss_alpha") is not None
+            and existing.get("sto_has_lumi_g") is not None
+            and existing.get("sto_has_alpha_b") is not None
+        ):
+            return existing
+    return None
 
-    cache_key = tex.source_path or tex.name
-    if reuse_existing and cache_key:
-        for existing in bpy.data.images:
-            if (
-                existing.get("sto_source_path") == cache_key
-                and existing.get("sto_image_version") == _STO_IMAGE_VERSION
-                and existing.get("sto_colorspace", colorspace) == colorspace
-                and existing.get("sto_use_alpha", use_alpha) == use_alpha
-                and existing.get("sto_has_gloss_alpha") is not None
-                and existing.get("sto_has_lumi_g") is not None
-                and existing.get("sto_has_alpha_b") is not None
-            ):
-                return existing
 
+def _set_alpha_and_colorspace(img, colorspace: str, use_alpha: bool) -> None:
+    # STO DXT5 _D/_L textures often carry gloss/0.0 in Alpha; CHANNEL_PACKED prevents EEVEE
+    # premultiply blackening.
+    try:
+        img.alpha_mode = "STRAIGHT" if use_alpha else "CHANNEL_PACKED"
+    except AttributeError:
+        pass
+    try:
+        img.colorspace_settings.name = colorspace
+    except Exception:  # noqa: BLE001 - unknown colour space name in a custom OCIO config
+        pass
+
+
+def _native_dds_image(bpy, tex: DecodedTexture, colorspace: str, use_alpha: bool):
+    """Pack the DDS bytes into a new Image and let Blender decode them.
+
+    Returns ``(image, rgba)`` with ``rgba`` top-down float32, or ``(None, None)`` if Blender cannot
+    read the DDS (for example volume textures).
+    """
+    img = bpy.data.images.new(name=tex.name, width=1, height=1, alpha=True)
+    try:
+        img.pack(data=tex.dds_bytes, data_len=len(tex.dds_bytes))
+        img.source = "FILE"
+        # Only used if the user unpacks the image: it then lands next to the .blend.
+        img.filepath_raw = f"//textures/{_UNSAFE_FILE_CHARS.sub('_', tex.name) or 'texture'}.dds"
+        _set_alpha_and_colorspace(img, colorspace, use_alpha)
+        w, h = (int(v) for v in img.size)
+        if w <= 0 or h <= 0:
+            raise ValueError("Blender could not decode the DDS")
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    except Exception:  # noqa: BLE001 - fall back to the NumPy decoder
+        bpy.data.images.remove(img)
+        return None, None
+    return img, px.reshape(h, w, 4)[::-1]
+
+
+def _generated_image(bpy, tex: DecodedTexture, colorspace: str, use_alpha: bool, pack_into_blend: bool):
+    """Write ``tex.rgba`` into a new generated Image (and pack it as PNG)."""
     w, h = int(tex.width), int(tex.height)
     img = bpy.data.images.new(name=tex.name, width=w, height=h, alpha=True, float_buffer=False)
+    # colorspace_settings.name and alpha_mode MUST be set before pixels.foreach_set:
+    # changing colorspace on an unpacked generated image in Blender 5.2 resets the pixel
+    # buffer to (0, 0, 0, 1) and clears is_dirty, causing img.pack() to be a no-op.
+    _set_alpha_and_colorspace(img, colorspace, use_alpha)
+    if pack_into_blend:
+        try:
+            img.file_format = "PNG"
+        except AttributeError:
+            pass
+    # Flip vertically for Blender's bottom-up image origin
+    rgba_bottom_up = np.ascontiguousarray(tex.rgba[::-1], dtype=np.float32)
+    img.pixels.foreach_set(rgba_bottom_up.ravel())
+    img.update()
+    if pack_into_blend:
+        img.pack()
+    return img
+
+
+def _tag_image(img, tex: DecodedTexture, cache_key: str, colorspace: str, use_alpha: bool) -> None:
     img["sto_source_path"] = cache_key
     img["sto_image_version"] = _STO_IMAGE_VERSION
     img["sto_format"] = tex.format_name
@@ -50,40 +111,50 @@ def create_blender_image(
     g_chan = tex.rgba[:, :, 1]
     b_chan = tex.rgba[:, :, 2]
     a_chan = tex.rgba[:, :, 3]
-    img["sto_has_gloss_alpha"] = bool(float(a_chan.std()) > 0.01 or float(a_chan.mean()) < 0.99)
+    a_mean = float(a_chan.mean())
+    img["sto_alpha_mean"] = a_mean
+    img["sto_has_gloss_alpha"] = bool(float(a_chan.std()) > 0.01 or a_mean < 0.99)
     img["sto_has_lumi_g"] = bool(float(g_chan.max()) > 0.02)
     img["sto_has_alpha_b"] = bool(
         float(b_chan.max()) > 0.05 and (float(b_chan.std()) > 0.01 or float(b_chan.mean()) < 0.99)
     )
 
-    # colorspace_settings.name and alpha_mode MUST be set before pixels.foreach_set:
-    # changing colorspace on an unpacked generated image in Blender 5.2 resets the pixel
-    # buffer to (0, 0, 0, 1) and clears is_dirty, causing img.pack() to be a no-op.
-    # STO DXT5 _D/_L textures often carry gloss/0.0 in Alpha; prevent EEVEE premultiply blackening.
-    try:
-        img.alpha_mode = "STRAIGHT" if use_alpha else "CHANNEL_PACKED"
-    except AttributeError:
-        pass
 
-    try:
-        img.colorspace_settings.name = colorspace
-    except Exception:
-        pass
+def create_blender_image(
+    tex: DecodedTexture,
+    *,
+    colorspace: str = "sRGB",
+    use_alpha: bool = False,
+    pack_into_blend: bool = True,
+    reuse_existing: bool = True,
+):
+    """Create (or reuse) a Blender Image for a decoded texture, without temp files.
 
-    if pack_into_blend:
-        try:
-            img.file_format = "PNG"
-        except AttributeError:
-            pass
+    If ``tex`` has DDS bytes and no pixels yet (``decode_texture_bytes(..., decode_pixels=False)``),
+    Blender decodes the DDS itself and the image stays packed as DDS whatever ``pack_into_blend``
+    says (it has no file on disk to point at). Otherwise the pixels are written into a generated
+    image, packed as PNG when ``pack_into_blend`` is set.
+    """
+    import bpy
 
-    # Flip vertically for Blender's bottom-up image origin
-    rgba_bottom_up = np.ascontiguousarray(tex.rgba[::-1], dtype=np.float32)
-    img.pixels.foreach_set(rgba_bottom_up.ravel())
-    img.update()
+    cache_key = tex.source_path or tex.name
+    if reuse_existing and cache_key:
+        existing = _find_cached(bpy, cache_key, colorspace, use_alpha)
+        if existing is not None:
+            return existing
 
-    if pack_into_blend:
-        img.pack()
+    img = None
+    if tex.rgba is None and tex.dds_bytes:
+        img, rgba = _native_dds_image(bpy, tex, colorspace, use_alpha)
+        # A rebuilt normal-map Z means the DDS no longer holds the pixels we want.
+        if img is not None and set_texture_pixels(tex, rgba):
+            bpy.data.images.remove(img)
+            img = None
+    if img is None:
+        ensure_texture_pixels(tex)
+        img = _generated_image(bpy, tex, colorspace, use_alpha, pack_into_blend)
 
+    _tag_image(img, tex, cache_key, colorspace, use_alpha)
     return img
 
 
@@ -104,7 +175,7 @@ def load_vfs_texture(
 
     raw = vfs.read_bytes(vfs_path)
     stem = vfs_path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
-    tex = decode_texture_bytes(raw, name=stem, source_path=vfs_path, crunch_exe=crunch_exe)
+    tex = decode_texture_bytes(raw, name=stem, source_path=vfs_path, crunch_exe=crunch_exe, decode_pixels=False)
     img = create_blender_image(
         tex,
         colorspace=colorspace,

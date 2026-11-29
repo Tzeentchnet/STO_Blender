@@ -355,6 +355,22 @@ class StoMaterialResolver:
         low = name.strip().lower()
         return bool(low and self._ctex_bin is not None and self._ctex_bin.has(low))
 
+    def materials_bin_record(self, name: str) -> Optional[Tuple[List[str], Tuple[int, int]]]:
+        """Materials.Bin record ``name`` as (string list, (raw bits, bit count)), or None."""
+        self.ensure_loaded()
+        mb = self._materials_bin
+        if mb is None or not name or not mb.has(name):
+            return None
+        bits = mb.get_record_bits(name)
+        if bits is None:
+            return None
+        return mb.get_strings(name), bits
+
+    def resolve_texture_vpath(self, stem_or_name: str, *, prefer_htex: bool = True) -> Optional[str]:
+        """Archive path of a texture stem (``None`` for placeholders, system templates and unknown stems)."""
+        self.ensure_loaded()
+        return self._resolve_tex_vpath(stem_or_name.strip().lower(), prefer_htex=prefer_htex)
+
     def has_material_def(self, name: str) -> bool:
         self.ensure_loaded()
         low = name.strip().lower()

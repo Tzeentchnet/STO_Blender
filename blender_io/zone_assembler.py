@@ -4,6 +4,7 @@ Collection layout (one sub-tree per imported layer)::
 
     STO_Zone_<zone>
     └── <zone>:<layer>
+        ├── .../Terrain                 the layer's heightfield terrain (one welded mesh, layered material)
         ├── .../Geometry                static models (shared meshes)
         │   └── .../Geometry/Interactive  models owned by an interactable (doors, consoles, ...)
         ├── .../Lights/<type>           Blender lights, split by Cryptic light type
@@ -43,9 +44,12 @@ from ..core.zones import (
     ZoneVolume,
     ZoneVolumeElement,
 )
+from ..core.terrain import TerrainMaterialDef, list_terrain_blocks, load_terrain, resolve_terrain_material
 from .material_builder import resolve_and_build_materials
 from .mesh_builder import build_blender_mesh
 from .ship_assembler import _filter_mset_models
+from .terrain_builder import build_terrain_object
+from .texture_loader import load_vfs_texture
 
 # Cryptic (x, y, z) Y-up -> Blender (x, -z, y) Z-up
 _BASIS = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
@@ -60,7 +64,7 @@ _LIGHT_TYPES = {
 }
 
 # Order of the category collections inside a layer collection
-_CATEGORY_ORDER = ("Geometry", "Lights", "Volumes", "Gameplay", "FX", "Sounds")
+_CATEGORY_ORDER = ("Terrain", "Geometry", "Lights", "Volumes", "Gameplay", "FX", "Sounds")
 _GAMEPLAY_ORDER = ("Interactables", "Volumes")
 
 
@@ -246,6 +250,9 @@ def import_zone(
     import_fx: bool = True,
     import_sounds: bool = True,
     hide_technical_volumes: bool = True,
+    import_terrain: bool = True,
+    terrain_lod: int = 0,
+    terrain_layered: bool = True,
     max_placements: int = 0,
     progress: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[object, List[object], StoZone]:
@@ -255,6 +262,8 @@ def import_zone(
     import bpy
     import mathutils
 
+    if layers is not None:
+        layers = list(layers)
     zone = catalog.load_zone(
         zone_entry,
         layers=layers,
@@ -399,6 +408,52 @@ def import_zone(
         else:
             cols.get(p.layer, "Geometry").objects.link(ob)
         objs.append(ob)
+
+    n_terrain_tris = 0
+    if import_terrain:
+        wanted = {name.lower() for name in (layers if layers is not None else zone_entry.layers)}
+        terrain_mats: Dict[str, TerrainMaterialDef] = {}
+
+        def terrain_material(name: str) -> TerrainMaterialDef:
+            if name not in terrain_mats:
+                terrain_mats[name] = resolve_terrain_material(resolver, name, prefer_htex=prefer_htex)
+            return terrain_mats[name]
+
+        def terrain_texture(vfs_path: str):
+            try:
+                return load_vfs_texture(
+                    vfs,
+                    vfs_path,
+                    colorspace="Non-Color",
+                    pack_into_blend=pack_textures,
+                    crunch_exe=crunch_exe,
+                    session_cache=tex_cache,
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad texture should not stop the import
+                zone.warnings.append(f"terrain texture {vfs_path}: {exc}")
+                return None
+
+        for blk in list_terrain_blocks(vfs, zone_entry.path):
+            if blk.name.lower() not in wanted:
+                continue
+            res = load_terrain(vfs, zone_entry.path, blk.name, terrain_lod, load_colors=import_materials)
+            zone.warnings.extend(f"terrain '{blk.name}': {w}" for w in res.warnings[:10])
+            ob = build_terrain_object(
+                res,
+                f"Terrain_{_clean(zone_entry.name)}_{blk.name}",
+                scale=scale,
+                import_materials=import_materials,
+                import_normals=import_normals,
+                pack_textures=pack_textures,
+                material_lookup=terrain_material if terrain_layered else None,
+                texture_loader=terrain_texture if terrain_layered else None,
+            )
+            if ob is None:
+                continue
+            cols.get(blk.name, "Terrain").objects.link(ob)
+            n_terrain_tris += len(ob.data.polygons)
+            zone.stats["terrain_tiles"] = zone.stats.get("terrain_tiles", 0) + len(res.tiles)
+    zone.stats["terrain_triangles"] = n_terrain_tris
 
     n_lights = 0
     if import_lights:

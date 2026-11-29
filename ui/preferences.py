@@ -163,7 +163,10 @@ class StoImporterPreferences(AddonPreferences):
     )
     pack_textures: BoolProperty(
         name="Pack Textures into .blend",
-        description="Embed decoded PNG textures inside the .blend (compatible with Cycles Texture Cache)",
+        description=(
+            "Embed generated textures (rebuilt normal maps, terrain colour maps) inside the .blend as PNG. "
+            "Textures Blender reads directly are always packed as their original DDS"
+        ),
         default=True,
     )
     import_scale: FloatProperty(

@@ -15,6 +15,7 @@ from ..blender_io.armature_builder import build_blender_armature
 from ..blender_io.character_assembler import import_character
 from ..blender_io.mesh_builder import create_mesh_object
 from ..blender_io.prop_assembler import import_prop
+from ..core.props import ObjlibTreeStats
 from ..blender_io.ship_assembler import assemble_ship_kit, import_mset_from_vfs, import_retail_ship
 from ..blender_io.texture_loader import create_blender_image, load_vfs_texture
 from ..blender_io.zone_assembler import import_zone
@@ -504,6 +505,7 @@ class STO_OT_import_prop(Operator):
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
+        tree_stats = ObjlibTreeStats()
         try:
             col, objs = import_prop(
                 vfs,
@@ -526,12 +528,19 @@ class STO_OT_import_prop(Operator):
                 pack_textures=props.pack_textures,
                 crunch_exe=crunch_exe or None,
                 skip_hidden=props.skip_hidden_meshes,
+                max_instances=props.max_prefab_instances,
+                tree_stats=tree_stats,
             )
         except FileNotFoundError as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
-        self.report({"INFO"}, f"Imported {len(objs)} mesh object(s) into '{col.name}'")
+        if tree_stats.truncated:
+            msg = f"'{col.name}' is incomplete: {tree_stats.summary()}"
+            print(f"[STO] {msg}")
+            self.report({"WARNING"}, f"{msg}. Raise 'Max Prefab Instances' (0 = unlimited) to import all of it.")
+        else:
+            self.report({"INFO"}, f"Imported {len(objs)} mesh object(s) into '{col.name}'")
         return {"FINISHED"}
 
 
@@ -539,8 +548,8 @@ class STO_OT_import_zone(Operator):
     bl_idname = "sto.import_zone"
     bl_label = "Import Map / Zone"
     bl_description = (
-        "Import a map's placed static geometry from its binned world cells, with lights, volumes, "
-        "interactables and FX / sound markers sorted into their own collections"
+        "Import a map's terrain and placed static geometry from its binned world cells, with lights, "
+        "volumes, interactables and FX / sound markers sorted into their own collections"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -599,6 +608,9 @@ class STO_OT_import_zone(Operator):
                 import_fx=props.import_zone_fx,
                 import_sounds=props.import_zone_sounds,
                 hide_technical_volumes=props.hide_technical_volumes,
+                import_terrain=props.import_zone_terrain,
+                terrain_lod=props.terrain_lod,
+                terrain_layered=props.terrain_shading == "LAYERED",
                 max_placements=props.max_zone_objects,
                 progress=_progress,
             )
@@ -612,6 +624,7 @@ class STO_OT_import_zone(Operator):
             print(f"[STO Importer] {zone.name}: {w}")
         st = loaded.stats
         extras = [
+            f"{st.get('terrain_tiles', 0):,} terrain tiles" if st.get("terrain_tiles") else "",
             f"{st.get('light_objects', 0):,} lights" if props.import_zone_lights else "",
             f"{st.get('volume_objects', 0):,} volumes" if props.import_zone_volumes else "",
             f"{st.get('interactables', 0):,} interactables" if props.import_zone_interactables else "",
@@ -803,7 +816,7 @@ class STO_OT_import_texture_file(Operator, ImportHelper):
     def execute(self, context):
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
-        tex = decode_texture_file(self.filepath, crunch_exe=crunch_exe or None)
+        tex = decode_texture_file(self.filepath, crunch_exe=crunch_exe or None, decode_pixels=False)
         cs = "Non-Color" if tex.is_normal_map else "sRGB"
         img = create_blender_image(tex, colorspace=cs, pack_into_blend=self.pack_textures)
         self.report({"INFO"}, f"Imported texture '{img.name}' ({img.size[0]}x{img.size[1]})")

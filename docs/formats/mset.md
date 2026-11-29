@@ -30,7 +30,7 @@ An `.mset` holds one or more named **models**. Each model has one or more **LODs
 | u8[name_len] | name (no padding, no NUL) |
 | u16 | lod_count |
 | lod_count × (u32 offset, u32 size) | Absolute file offset and byte size of each LOD's ModelData chunk |
-| 12 bytes | *collision / extra info*. Skipped. |
+| 12 bytes | **Collision mesh**: `u32 offset, u32 packed_size, u32 unknown`, all big-endian. Skipped by the importer. When non-zero (about half of all models in a 400-file sample), `offset`/`packed_size` locate a zlib blob holding a PhysX cooked triangle mesh (`NXSMESH`). The third field is not the unpacked size. See [Terrain](terrain.md#collision-tiles) for the cooked-mesh layout. |
 
 A LOD whose offset or size is `0`, or whose chunk runs past the end of the file, is skipped.
 
@@ -121,7 +121,7 @@ u8   payload[...]        variable-length deltas, consumed in code order
 | 3 | 4 | Literal `f32` (float blocks) or `i32` (integer blocks), little-endian |
 
 * **Float blocks:** codes 1 and 2 are scaled by `2^-scale_exp`. Code 3 literals are **not** scaled.
-* **Triangle block:** each delta has `+1` added before integration, so a run of sequential indices compresses to all-zero codes.
+* **Integer blocks** (triangles, colours, bone weights and indices): each delta has `+1` added before integration, so a run of sequential triangle indices compresses to all-zero codes. This applies to **every** integer block, not just triangles. Without it, each delta-coded colour or skin block drifts by −1 per element. That was checked on all 56 such blocks found: blend weights and bone weights then sum to exactly 255 again. Most colour and skin blocks are stored raw, so only about 0.5 % of models are affected.
 * **Integration:** the deltas are reshaped to `(count, stride)` and summed cumulatively along `axis=0`. Each component (x, y, z, …) is its own running sum.
 
 The decoder is fully vectorized with NumPy (`unpack_packdata_block`).

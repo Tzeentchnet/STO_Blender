@@ -14,7 +14,14 @@ from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.materials import MaterialTextureSet, StoMaterialResolver
 from STO_Blender.core.modelheaders import StoModelHeaders
 from STO_Blender.core.mset import MsetFile, MsetLod, MsetModel, SubObject
-from STO_Blender.core.props import ObjlibInstanceNode, PropEntry, StoPropCatalog
+from STO_Blender.core.props import (
+    ObjlibChildRef,
+    ObjlibGroupDef,
+    ObjlibInstanceNode,
+    ObjlibTreeStats,
+    PropEntry,
+    StoPropCatalog,
+)
 
 PIGGS_DIR = autodetect_piggs_dir()
 
@@ -254,6 +261,10 @@ def test_mocked_prop_assembler_instancing_and_swaps(monkeypatch):
             self.name = name
             self.objects = _FakeCollectionProp()
             self.children = _FakeCollectionProp()
+            self.custom = {}
+
+        def __setitem__(self, key, value):
+            self.custom[key] = value
 
     created_meshes = _FakeCollectionProp(_FakeMesh)
     created_objs = _FakeCollectionProp()
@@ -362,6 +373,7 @@ def test_mocked_prop_assembler_instancing_and_swaps(monkeypatch):
 
     col, objs = pa.import_prop(fake_vfs, None, fake_cat, entry, scale=0.5)
     assert col.name == "STO_Prop_DoorAssembly"
+    assert col.custom["sto_tree_truncated"] is False
     assert len(objs) == 3
     # Leaf_A and Leaf_B share 1 mesh datablock; Leaf_C has its own swapped mesh datablock -> 2 meshes total
     assert len(created_meshes) == 2
@@ -774,3 +786,88 @@ def test_build_blender_material_character_shaders_mocked(monkeypatch):
     m_human = mb.build_blender_material("Default", skin_set, dummy_vfs, skin_color=(156, 135, 120, 255))
     assert m_blue is not m_human
     assert m_blue.name != m_human.name
+
+
+def _synthetic_prop_catalog(groups):
+    cat = StoPropCatalog.__new__(StoPropCatalog)
+    cat._loaded = True
+    cat._objlib_groups = {g.uid: g for g in groups}
+    return cat
+
+
+def _gd(uid, children=(), mesh=True, name=None):
+    refs = [ObjlibChildRef(c, f"c{c}", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)) for c in children]
+    return ObjlibGroupDef(
+        uid=uid,
+        name=name or f"G{uid}",
+        scope="Test",
+        tags="",
+        children=refs,
+        model_name=f"M{uid}" if mesh else "",
+        mset_path=f"m{uid}.mset" if mesh else "",
+    )
+
+
+def _count_meshes(node):
+    return (1 if node.mset_path else 0) + sum(_count_meshes(c) for c in node.children)
+
+
+def test_objlib_tree_instance_limit_reports_truncation():
+    # Root (no mesh) -> 10 groups, each holding 1 mesh + 4 leaf meshes = 50 instances in all.
+    groups = [_gd(1, children=range(10, 20), mesh=False)]
+    for g in range(10, 20):
+        leaves = [100 + g * 10 + k for k in range(4)]
+        groups.append(_gd(g, children=leaves))
+        groups.extend(_gd(leaf) for leaf in leaves)
+    cat = _synthetic_prop_catalog(groups)
+
+    stats = ObjlibTreeStats()
+    tree = cat.resolve_objlib_tree(1, max_instances=0, stats=stats)
+    assert _count_meshes(tree) == 50
+    assert stats.instances == 50 and not stats.truncated and stats.summary() == ""
+
+    stats = ObjlibTreeStats()
+    tree = cat.resolve_objlib_tree(1, max_instances=12, stats=stats)
+    assert _count_meshes(tree) == 12 == stats.instances
+    assert stats.truncated
+    assert stats.instances + stats.skipped_by_instance_limit == 50
+    assert "12 of ~50" in stats.summary()
+
+
+def test_objlib_tree_depth_limit_and_cycles():
+    # Chain 1 -> 2 -> 3 -> 4 -> 5, and 5 points back at 1 (a cycle).
+    groups = [_gd(1, [2]), _gd(2, [3]), _gd(3, [4]), _gd(4, [5]), _gd(5, [1])]
+    cat = _synthetic_prop_catalog(groups)
+
+    stats = ObjlibTreeStats()
+    tree = cat.resolve_objlib_tree(1, max_depth=0, stats=stats)
+    assert _count_meshes(tree) == 5
+    assert stats.cycles_skipped == 1 and not stats.truncated and stats.deepest_level == 4
+
+    stats = ObjlibTreeStats()
+    tree = cat.resolve_objlib_tree(1, max_depth=2, stats=stats)
+    assert _count_meshes(tree) == 3
+    assert stats.skipped_by_depth_limit == 1 and stats.truncated
+    assert "depth limit 2" in stats.summary()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_largest_live_prefab_expands_fully_by_default():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        pcat = StoPropCatalog(vfs, StoMaterialResolver(vfs), StoModelHeaders(vfs))
+        pcat.ensure_loaded()
+        biggest = max((p for p in pcat.props if p.source == "objlib"), key=lambda p: p.mesh_count)
+        assert biggest.mesh_count > 3000  # used to be cut off silently at 3,000
+
+        stats = ObjlibTreeStats()
+        tree = pcat.resolve_objlib_tree(biggest.uid, stats=stats)
+        assert not stats.truncated
+        assert _count_meshes(tree) == stats.instances == biggest.mesh_count
+
+        stats = ObjlibTreeStats()
+        pcat.resolve_objlib_tree(biggest.uid, max_instances=3000, stats=stats)
+        assert stats.truncated and stats.instances == 3000
+        assert stats.instances + stats.skipped_by_instance_limit == biggest.mesh_count
+    finally:
+        vfs.close()

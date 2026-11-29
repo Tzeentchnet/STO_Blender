@@ -229,6 +229,23 @@ class PackedStructBin:
         self._cache[idx] = out
         return out
 
+    def get_record_bits(self, name: str) -> Optional[Tuple[int, int]]:
+        """Raw bit stream of record ``name`` as ``(value, bit_count)``, bit 0 = first bit of the record.
+
+        The string-index list decoded by :meth:`get_strings` is only the start of a record. The rest
+        holds the struct's other fields, for example material op-input values (see
+        ``core/terrain.py: decode_leading_float_inputs``).
+        """
+        idx = self._by_name.get(name.strip().lower())
+        if idx is None:
+            return None
+        ofs = self.entries[idx][2]
+        nxt_ofs = self.entries[idx + 1][2] if idx + 1 < len(self.entries) else len(self._pss_data) * 8
+        if nxt_ofs <= ofs:
+            return None
+        raw = self._pss_data[ofs // 8 : (nxt_ofs + 7) // 8]
+        return int.from_bytes(raw, "little") >> (ofs % 8), nxt_ofs - ofs
+
     def _decode_slice(self, ofs: int, nxt_ofs: int) -> List[str]:
         pss_data = self._pss_data
         b0 = ofs // 8
