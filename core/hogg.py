@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import struct
@@ -9,17 +10,28 @@ import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, BinaryIO, Callable, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .index_cache import IndexCache
+
+from .sto_install import (  # noqa: F401  (re-exported: callers import these from here)
+    CANDIDATE_PIGGS_DIRS,
+    StoInstall,
+    autodetect_piggs_dir,
+    find_sto_installs,
+)
 
 HOGG_MAGIC = 0xDEADF00D
 
-# Standard STO install paths checked during auto-detection
-CANDIDATE_PIGGS_DIRS = (
-    r"G:\SteamLibrary\steamapps\common\Star Trek Online\Star Trek Online\Live\piggs",
-    r"C:\Program Files (x86)\Steam\steamapps\common\Star Trek Online\Star Trek Online\Live\piggs",
-    r"C:\Program Files\Star Trek Online\Star Trek Online\Live\piggs",
-    r"C:\Users\Public\Games\Cryptic Studios\Star Trek Online\Live\piggs",
-)
+
+class HoggChecksumError(ValueError):
+    """An entry's data does not match the checksum stored in the archive's file list."""
+
+
+def hogg_checksum(data: bytes) -> int:
+    """The file-list checksum: the first 4 bytes of the MD5 of the *uncompressed* data, read little-endian."""
+    return int.from_bytes(hashlib.md5(data).digest()[:4], "little")
 
 
 @dataclass(slots=True)
@@ -32,8 +44,9 @@ class HoggEntry:
     size: int
     unpacked_size: int
     flags: int
-    timestamp: int
-    checksum: int
+    timestamp: int  # Unix time (seconds) the file was written into the archive
+    checksum: int  # see hogg_checksum()
+    # Optional per-file header blob. For .wtex it is a copy of the texture's header (its first hdr_size bytes).
     header_data: bytes = b""
 
     @property
@@ -93,13 +106,26 @@ def _apply_datalist_journal(datalist: List[bytes], journal: bytes) -> None:
 class HoggArchive:
     """Lazy reader for a single Cryptic .hogg archive."""
 
-    def __init__(self, filepath: str | Path, fileobj: Optional[BinaryIO] = None) -> None:
+    def __init__(
+        self, filepath: str | Path, fileobj: Optional[BinaryIO] = None, *, verify_checksums: bool = False
+    ) -> None:
         self.filepath = str(filepath)
         self.name = os.path.basename(self.filepath)
         self._lock = threading.Lock()
         self._fp = fileobj if fileobj is not None else open(self.filepath, "rb")
         self.entries: Dict[str, HoggEntry] = {}
-        self._read_index()
+        self.version = 0
+        # True when the operation journal holds anything. Every shipped archive has an all-zero journal, so
+        # data there probably means a write was interrupted and the index may not match the stored data.
+        self.op_journal_pending = False
+        # Check every read against the stored checksum and raise HoggChecksumError on a mismatch.
+        self.verify_checksums = verify_checksums
+        try:
+            self._read_index()
+        except BaseException:
+            if fileobj is None:
+                self._fp.close()
+            raise
 
     @classmethod
     def from_bytes(cls, blob: bytes, name: str = "<memory>") -> "HoggArchive":
@@ -116,9 +142,11 @@ class HoggArchive:
         if magic != HOGG_MAGIC:
             raise ValueError(f"Invalid HOGG magic {magic:#x} in {self.filepath}")
         if ver < 10:
-            raise ValueError(f"Unsupported HOGG version {ver} in {self.filepath}")
+            raise ValueError(f"Unsupported HOGG version {ver} in {self.filepath} (only v10 and later are known)")
+        self.version = ver
 
-        f.seek(24 + op_j_sz)
+        op_journal = f.read(op_j_sz)
+        self.op_journal_pending = op_journal.count(0) != len(op_journal)
         dl_journal = f.read(dl_j_sz)
         fl_raw = f.read(fl_sz)
         ea_raw = f.read(ea_sz)
@@ -167,13 +195,43 @@ class HoggArchive:
                 header_data=hdr_data,
             )
 
-    def read_entry(self, entry: HoggEntry) -> bytes:
+    def read_entry(self, entry: HoggEntry, verify: Optional[bool] = None) -> bytes:
+        """Read and inflate an entry. ``verify`` (default: ``self.verify_checksums``) checks its checksum."""
         with self._lock:
             self._fp.seek(entry.offset)
             raw = self._fp.read(entry.size)
-        if entry.is_compressed:
-            return zlib.decompress(raw)
-        return raw
+        data = zlib.decompress(raw) if entry.is_compressed else raw
+        if self.verify_checksums if verify is None else verify:
+            actual = hogg_checksum(data)
+            if actual != entry.checksum:
+                raise HoggChecksumError(
+                    f"Checksum mismatch for {entry.path} in {self.name} "
+                    f"(stored {entry.checksum:#010x}, data {actual:#010x})"
+                )
+        return data
+
+    def verify_entry(self, entry: HoggEntry) -> bool:
+        """True if the entry reads, inflates and matches its stored checksum."""
+        try:
+            self.read_entry(entry, verify=True)
+        except (HoggChecksumError, zlib.error, OSError):
+            return False
+        return True
+
+    def find_corrupt_entries(self, progress: Optional[Callable[[int, int], None]] = None) -> List[str]:
+        """Read every entry and return the paths that fail to inflate or do not match their checksum.
+
+        This reads the whole archive, so it takes about as long as copying the file.
+        """
+        bad: List[str] = []
+        ordered = sorted(self.entries.values(), key=lambda e: e.offset)  # sequential disk access
+        total = len(ordered)
+        for i, entry in enumerate(ordered):
+            if not self.verify_entry(entry):
+                bad.append(entry.path)
+            if progress is not None:
+                progress(i + 1, total)
+        return bad
 
     def close(self) -> None:
         with self._lock:
@@ -206,9 +264,20 @@ def _archive_priority(filename: str) -> int:
 class StoVfs:
     """Unified Virtual File System across all .hogg files in an STO piggs directory."""
 
-    def __init__(self, piggs_dir: str | Path) -> None:
+    def __init__(
+        self,
+        piggs_dir: str | Path,
+        *,
+        cache_dir: Optional[str | Path] = None,
+        verify_checksums: bool = False,
+    ) -> None:
         self.piggs_dir = str(piggs_dir)
         self.archives: Dict[str, HoggArchive] = {}
+        # Archives that could not be opened: lowercase file name -> reason
+        self.failed_archives: Dict[str, str] = {}
+        self._verify_checksums = verify_checksums
+        # On-disk cache for catalogs built from this VFS (None = disabled). See index_cache.py.
+        self.index_cache: Optional["IndexCache"] = None
         # Normalized lowercase path -> (HoggArchive, HoggEntry)
         self.files: Dict[str, Tuple[HoggArchive, HoggEntry]] = {}
         # Stem indices for fast texture/skeleton/model resolution
@@ -219,6 +288,26 @@ class StoVfs:
         self.atrk_paths: List[str] = []
         self.texture_paths: List[str] = []
         self._load_all()
+        if cache_dir is not None:
+            from .index_cache import IndexCache  # noqa: PLC0415  (avoid an import cycle)
+
+            self.index_cache = IndexCache.for_piggs_dir(cache_dir, self.piggs_dir)
+
+    @property
+    def verify_checksums(self) -> bool:
+        """Check every read against the archive's stored checksum (raises HoggChecksumError on mismatch)."""
+        return self._verify_checksums
+
+    @verify_checksums.setter
+    def verify_checksums(self, value: bool) -> None:
+        self._verify_checksums = bool(value)
+        for arc in self.archives.values():
+            arc.verify_checksums = self._verify_checksums
+
+    @property
+    def archives_with_pending_journal(self) -> List[str]:
+        """Archives whose operation journal is not empty (a write to them was probably interrupted)."""
+        return sorted(name for name, arc in self.archives.items() if arc.op_journal_pending)
 
     def _load_all(self) -> None:
         if not os.path.isdir(self.piggs_dir):
@@ -231,8 +320,9 @@ class StoVfs:
         for fname in hogg_files:
             full = os.path.join(self.piggs_dir, fname)
             try:
-                arc = HoggArchive(full)
-            except Exception:
+                arc = HoggArchive(full, verify_checksums=self._verify_checksums)
+            except Exception as exc:  # bad magic, unsupported version, I/O error: skip, but remember why
+                self.failed_archives[fname.lower()] = str(exc)
                 continue
             self.archives[fname.lower()] = arc
             for norm, entry in arc.entries.items():
@@ -377,10 +467,3 @@ class StoVfs:
         for arc in self.archives.values():
             arc.close()
         self.archives.clear()
-
-
-def autodetect_piggs_dir() -> Optional[str]:
-    for cand in CANDIDATE_PIGGS_DIRS:
-        if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "bins.hogg")):
-            return cand
-    return None

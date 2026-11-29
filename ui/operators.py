@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Dict
 
 import bpy
@@ -20,12 +21,15 @@ from ..blender_io.ship_assembler import assemble_ship_kit, import_mset_from_vfs,
 from ..blender_io.texture_loader import create_blender_image, load_vfs_texture
 from ..blender_io.zone_assembler import import_zone
 from ..core.atrk import AtrkCompressedError, parse_atrk_bytes, parse_atrk_file
-from ..core.hogg import autodetect_piggs_dir
+from ..core.hogg import find_sto_installs
+from ..core.index_cache import clear_cache_dir
 from ..core.mset import parse_mset_file
 from ..core.skel import parse_skel_file
 from ..core.wtex import decode_texture_file
 from .preferences import (
+    close_vfs,
     get_addon_prefs,
+    get_cache_dir,
     get_character_catalog,
     get_model_headers,
     get_prop_catalog,
@@ -198,16 +202,22 @@ class STO_OT_autodetect_piggs(Operator):
     bl_description = "Locate Star Trek Online's Live\\piggs directory automatically"
 
     def execute(self, context):
-        found = autodetect_piggs_dir()
-        if not found:
-            self.report({"WARNING"}, "Could not auto-detect STO Live\\piggs directory")
+        installs = find_sto_installs()
+        if not installs:
+            self.report({"WARNING"}, "Could not find a Star Trek Online install (looked in Steam, Arc and common folders)")
             return {"CANCELLED"}
         prefs = get_addon_prefs(context)
+        want = prefs.preferred_shard.lower() if prefs else "live"
+        chosen = next((i for i in installs if i.shard.lower() == want), installs[0])
         if prefs:
-            prefs.piggs_dir = found
-        get_vfs(piggs_dir=found, force_reload=True)
+            prefs.piggs_dir = chosen.piggs_dir
+        get_vfs(piggs_dir=chosen.piggs_dir, force_reload=True)
         sync_browser_list(context)
-        self.report({"INFO"}, f"Detected STO piggs: {found}")
+        others = [f"{i.shard}: {i.piggs_dir}" for i in installs if i is not chosen]
+        msg = f"Detected STO {chosen.shard} ({chosen.source}): {chosen.piggs_dir}"
+        if others:
+            msg += " | Also found " + "; ".join(others)
+        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -228,6 +238,102 @@ class STO_OT_refresh_index(Operator):
             f"{len(vfs.skel_paths):,} skeletons, {len(vfs.atrk_paths):,} animations",
         )
         return {"FINISHED"}
+
+
+class STO_OT_clear_index_cache(Operator):
+    bl_idname = "sto.clear_index_cache"
+    bl_label = "Clear Catalog Cache"
+    bl_description = "Delete the cached ship, character and prop catalogs. They are rebuilt on next use"
+
+    def execute(self, context):
+        cache_dir = get_cache_dir()
+        close_vfs()  # the loaded catalogs would otherwise keep serving the old state
+        clear_cache_dir(cache_dir)
+        self.report({"INFO"}, f"Cleared catalog cache in {cache_dir}")
+        return {"FINISHED"}
+
+
+class STO_OT_verify_archives(Operator):
+    bl_idname = "sto.verify_archives"
+    bl_label = "Check All Archives"
+    bl_description = (
+        "Read every file in every .hogg and compare it with its stored checksum to find corrupted data. "
+        "Reads the whole install (tens of GB); press Esc to stop"
+    )
+
+    _SLICE_SECONDS = 0.1
+
+    def _start(self, context) -> bool:
+        vfs = get_vfs()
+        if vfs is None:
+            self.report({"ERROR"}, "Invalid STO piggs directory. Check Add-on Preferences.")
+            return False
+        self._queue = [
+            (arc, entry)
+            for arc in vfs.archives.values()
+            for entry in sorted(arc.entries.values(), key=lambda e: e.offset)  # sequential disk reads
+        ]
+        self._pos = 0
+        self._bad = []
+        self._timer = None
+        return True
+
+    def _step(self, deadline: float) -> None:
+        queue = self._queue
+        while self._pos < len(queue) and time.perf_counter() < deadline:
+            arc, entry = queue[self._pos]
+            if not arc.verify_entry(entry):
+                self._bad.append(f"{arc.name}: {entry.path}")
+            self._pos += 1
+
+    def _finish(self, context, cancelled: bool) -> set:
+        if self._timer is not None:
+            wm = context.window_manager
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+            wm.progress_end()
+            context.workspace.status_text_set(None)
+        checked = f"{self._pos:,} of {len(self._queue):,} files"
+        if self._bad:
+            print(f"[STO] {len(self._bad)} corrupt archive entries:")
+            for line in self._bad:
+                print(f"[STO]   {line}")
+            self.report(
+                {"WARNING"},
+                f"{len(self._bad):,} corrupt files in {checked} (listed in the system console). "
+                "Verify the game files in the launcher",
+            )
+        else:
+            self.report({"INFO"}, f"{'Stopped: ' if cancelled else ''}No corruption in {checked}")
+        return {"CANCELLED"} if cancelled else {"FINISHED"}
+
+    def execute(self, context):  # scripted use: runs to completion
+        if not self._start(context):
+            return {"CANCELLED"}
+        self._step(float("inf"))
+        return self._finish(context, cancelled=False)
+
+    def invoke(self, context, _event):
+        if not self._start(context):
+            return {"CANCELLED"}
+        wm = context.window_manager
+        wm.progress_begin(0, max(1, len(self._queue)))
+        self._timer = wm.event_timer_add(0.01, window=context.window)
+        wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type == "ESC":
+            return self._finish(context, cancelled=True)
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        self._step(time.perf_counter() + self._SLICE_SECONDS)
+        context.window_manager.progress_update(self._pos)
+        pct = 100.0 * self._pos / max(1, len(self._queue))
+        context.workspace.status_text_set(f"Checking STO archives: {pct:.1f}% (Esc to stop)")
+        if self._pos >= len(self._queue):
+            return self._finish(context, cancelled=False)
+        return {"RUNNING_MODAL"}
 
 
 class STO_OT_import_mset_vfs(Operator):
@@ -885,6 +991,8 @@ def _menu_func_import(self, context) -> None:
 _CLASSES = (
     STO_OT_autodetect_piggs,
     STO_OT_refresh_index,
+    STO_OT_clear_index_cache,
+    STO_OT_verify_archives,
     STO_OT_import_retail_ship,
     STO_OT_import_ship_kit,
     STO_OT_import_character,

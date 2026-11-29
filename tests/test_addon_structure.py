@@ -550,8 +550,11 @@ def test_addon_ui_register_unregister_mocked(monkeypatch):
 
     import STO_Blender
     STO_Blender.register()
-    assert len(registered) == 20
+    assert len(registered) == 22
     assert STO_Blender.ui.operators.STO_OT_import_zone in registered
+    assert STO_Blender.ui.operators.STO_OT_verify_archives in registered
+    assert STO_Blender.ui.operators.STO_OT_clear_index_cache in registered
+    assert "use_index_cache" in STO_Blender.ui.preferences.StoImporterPreferences.__annotations__
     assert "zone_layers" in STO_Blender.ui.panels.StoImporterSceneProps.__annotations__
     assert hasattr(fake_bpy.types.Scene, "sto_importer")
     assert "anim_count" in STO_Blender.ui.panels.StoBrowserItem.__annotations__

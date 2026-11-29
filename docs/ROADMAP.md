@@ -43,7 +43,7 @@ Each item links to the code it concerns. The format pages under [`formats/`](for
 | 🟡 | Crunch `DXT5_CCXY` (YCoCg) colour conversion | Emitted as plain DXT5. Colours will be wrong if any STO texture uses it. |
 | 🟡 | Crunch `DXN_YX` channel swap | Both DXN variants are written as `ATI2` with no X/Y swap. |
 | 🟡 | Crunch performance | The Huffman decode loop is pure Python, so 2K and 4K textures are slow. Options: vectorize per-chunk decoding, cache the transcoded DDS on disk keyed by archive path + timestamp, or add a compiled fast path. External `crunch.exe` is the current workaround. |
-| 🟡 | Parse the `.wtex` header | Only `hdr_size` is read. The remaining fields probably hold dimensions, format, flags and mip count. They could validate payloads and carry sampler hints (wrap/clamp, sRGB). |
+| 🟡 | Parse the `.wtex` header | Only `hdr_size` is read. The archive keeps a copy of each header as the entry's `header_data`, so all textures could be described without inflating them. The remaining fields probably hold dimensions, format, flags and mip count. They could validate payloads and carry sampler hints (wrap/clamp, sRGB). |
 | 🟢 | Mip levels and array textures | Only level 0 is decoded. Crunch cube maps decode all six faces on request (used for reflection maps; see [WTEX / HTEX](formats/wtex-htex.md)). Array textures are unsupported. |
 | 🟢 | Enable CRC checks in debug mode | `verify_crc` exists but is never turned on. |
 | ✅ | ~~Make normal-map detection explicit~~ | Done for shader-graph materials: the op type and its `IsDXT5nm` input say how a map is decoded (`dxt5nmExpand`), textures load raw and Z is rebuilt in nodes. The channel fallback still guesses from suffixes, Crunch formats and channel statistics. See [Materials](formats/materials.md#the-output-op-and-the-lighting-model). |
@@ -119,10 +119,10 @@ Each item links to the code it concerns. The format pages under [`formats/`](for
 
 | | Item | Notes |
 |---|---|---|
-| 🟡 | Smarter install discovery | `autodetect_piggs_dir` checks four hard-coded paths. Add Steam `libraryfolders.vdf` parsing, the Arc / Cryptic launcher registry keys, and `Playtest` / `Tribble` shards. |
-| 🟢 | Persist the VFS index | Startup opens and indexes every `.hogg` and rebuilds the catalogs (14k+ costumes). Cache the indices on disk, keyed by archive size and mtime. |
-| 🟢 | Operation journal and header data | The operation journal is skipped, and per-file `header_data`, `flags` and `checksum` are unused. Not needed for reading today, but checksums would help diagnose corrupted installs. |
-| 🟢 | Support HOGG versions below 10 | They are rejected. Only needed for old or archived installs. |
+| ✅ | ~~Smarter install discovery~~ | Done: `find_sto_installs` reads Steam's registry path, `libraryfolders.vdf` and the app manifest, searches the Arc / Cryptic / PWE registry keys and uninstall entries, tries common folders on every drive, and finds every shard (`Live`, `Playtest`). The preferences have a **Shard** setting. See [HOGG](formats/hogg.md#auto-detection). |
+| ✅ | ~~Persist the VFS index~~ | Done for the part that is slow: the ship, character and prop catalogs are pickled after they are built, keyed by archive name, size and mtime plus a hash of the `core/` sources. A cold start is about 20 s, a warm one about 2.5 s. The archive index itself is not cached because it rebuilds in about 0.6 s. See [HOGG](formats/hogg.md#catalog-cache). |
+| ✅ | ~~Operation journal and header data~~ | Done: the checksum is the first 4 bytes of the MD5 of the uncompressed data, read little-endian. It can be checked on every read or across the whole install from the preferences. `header_data` is the `.wtex` header. A non-empty operation journal is flagged as a probable interrupted write; it is never non-empty in a current install, so its format is still unknown. See [HOGG](formats/hogg.md#checksums). |
+| 🟢 | Support HOGG versions below 10 | They are rejected, now with the reason shown in the preferences. Every archive in a current install is v10, including the 11k nested ones, so there is no sample to work from. Only needed for old or archived installs. |
 
 ## Export / Round-trip (deferred, out of scope for now)
 

@@ -12,6 +12,7 @@ from .atrk import count_importable_animations_for_skeletons
 from .characters import _build_skel_stem_index, load_costume_skeleton_map, resolve_skeleton_by_name
 from .cryptic_bin import PackedStructBin, get_parsen_payload_start, iter_inline_records, read_pstr
 from .hogg import StoVfs
+from .index_cache import restore_catalog_state, save_catalog_state
 from .materials import CostumeGeoRecord, StoMaterialResolver
 from .modelheaders import StoModelHeaders
 
@@ -263,7 +264,20 @@ class StoPropCatalog:
         self._loaded = True
         self.resolver.ensure_loaded()
         self.model_headers.ensure_loaded()
+        if restore_catalog_state(self, "props"):
+            self._load_player_costumes()
+            return
+        self._build()
+        save_catalog_state(self, "props")
 
+    def _load_player_costumes(self) -> None:
+        if self._player_costumes is None and self.vfs.exists("Bin/Playercostume.Bin"):
+            try:
+                self._player_costumes = PackedStructBin(self.vfs.read_bytes("Bin/Playercostume.Bin"))
+            except Exception:
+                self._player_costumes = None
+
+    def _build(self) -> None:
         mset_by_stem: Dict[str, str] = {}
         for p in self.vfs.mset_paths:
             stem = p.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()

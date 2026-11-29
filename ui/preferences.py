@@ -6,11 +6,12 @@ import os
 from typing import Optional
 
 import bpy
-from bpy.props import BoolProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 from bpy.types import AddonPreferences
 
 from ..core.characters import StoCharacterCatalog
 from ..core.hogg import CANDIDATE_PIGGS_DIRS, StoVfs, autodetect_piggs_dir
+from ..core.index_cache import default_cache_dir
 from ..core.materials import StoMaterialResolver
 from ..core.modelheaders import StoModelHeaders
 from ..core.props import StoPropCatalog
@@ -36,6 +37,14 @@ def get_addon_prefs(context=None) -> Optional["StoImporterPreferences"]:
     return addon.preferences if addon else None
 
 
+def get_cache_dir() -> str:
+    """Folder for the on-disk catalog cache: the extension's user folder, else a per-user cache folder."""
+    try:
+        return bpy.utils.extension_path_user(_BASE_PACKAGE, path="index_cache", create=True)
+    except Exception:  # not installed as an extension (legacy add-on, tests)
+        return str(default_cache_dir())
+
+
 def get_vfs(piggs_dir: Optional[str] = None, force_reload: bool = False) -> Optional[StoVfs]:
     global _CACHED_VFS, _CACHED_RESOLVER, _CACHED_CATALOG, _CACHED_MODEL_HEADERS, _CACHED_PIGGS_DIR
 
@@ -50,7 +59,13 @@ def get_vfs(piggs_dir: Optional[str] = None, force_reload: bool = False) -> Opti
         return _CACHED_VFS
 
     close_vfs()
-    _CACHED_VFS = StoVfs(piggs_dir)
+    prefs = get_addon_prefs()
+    use_cache = prefs.use_index_cache if prefs else True
+    _CACHED_VFS = StoVfs(
+        piggs_dir,
+        cache_dir=get_cache_dir() if use_cache else None,
+        verify_checksums=prefs.verify_checksums if prefs else False,
+    )
     _CACHED_RESOLVER = StoMaterialResolver(_CACHED_VFS)
     _CACHED_CATALOG = StoShipCatalog(_CACHED_VFS, _CACHED_RESOLVER)
     _CACHED_MODEL_HEADERS = StoModelHeaders(_CACHED_VFS)
@@ -147,6 +162,11 @@ def close_vfs() -> None:
     _CACHED_PIGGS_DIR = ""
 
 
+def _apply_verify_checksums(prefs) -> None:
+    if _CACHED_VFS is not None:
+        _CACHED_VFS.verify_checksums = prefs.verify_checksums
+
+
 class StoImporterPreferences(AddonPreferences):
     bl_idname = _BASE_PACKAGE
 
@@ -176,6 +196,32 @@ class StoImporterPreferences(AddonPreferences):
         min=0.0001,
         max=100.0,
     )
+    preferred_shard: EnumProperty(
+        name="Shard",
+        description="Which game shard Auto-Detect picks when several are installed",
+        items=(
+            ("Live", "Live", "The live game"),
+            ("Playtest", "Playtest (Tribble)", "The Tribble test server"),
+        ),
+        default="Live",
+    )
+    use_index_cache: BoolProperty(
+        name="Cache Catalogs on Disk",
+        description=(
+            "Save the ship, character and prop catalogs after they are built and reuse them next session. "
+            "The cache is rebuilt automatically after a game patch or an add-on update"
+        ),
+        default=True,
+    )
+    verify_checksums: BoolProperty(
+        name="Verify Archive Checksums",
+        description=(
+            "Check every file read from the archives against its stored checksum and fail on a mismatch. "
+            "Slightly slower; use it to diagnose a corrupted install"
+        ),
+        default=False,
+        update=lambda self, _ctx: _apply_verify_checksums(self),
+    )
     crunch_exe_path: StringProperty(
         name="External crunch.exe (Optional)",
         description="Optional external crunch CLI executable to accelerate 2K+ .crn transcoding",
@@ -190,6 +236,7 @@ class StoImporterPreferences(AddonPreferences):
         row = box.row(align=True)
         row.prop(self, "piggs_dir")
         row.operator("sto.autodetect_piggs", text="Auto-Detect", icon="VIEWZOOM")
+        box.prop(self, "preferred_shard")
         box.operator("sto.refresh_index", text="Load / Refresh Archive Index", icon="FILE_REFRESH")
 
         if _CACHED_VFS is not None:
@@ -201,6 +248,19 @@ class StoImporterPreferences(AddonPreferences):
                      f"{len(_CACHED_VFS.atrk_paths):,} anims",
                 icon="CHECKMARK",
             )
+            for name, reason in sorted(_CACHED_VFS.failed_archives.items()):
+                box.label(text=f"Skipped {name}: {reason}", icon="ERROR")
+            for name in _CACHED_VFS.archives_with_pending_journal:
+                box.label(text=f"{name}: unfinished write in its journal; the install may be damaged", icon="ERROR")
+
+        cache = layout.box()
+        cache.label(text="Archive Cache & Integrity", icon="DISK_DRIVE")
+        row = cache.row(align=True)
+        row.prop(self, "use_index_cache")
+        row.operator("sto.clear_index_cache", text="Clear Cache", icon="TRASH")
+        row = cache.row(align=True)
+        row.prop(self, "verify_checksums")
+        row.operator("sto.verify_archives", text="Check All Archives", icon="CHECKMARK")
 
         opts = layout.box()
         opts.label(text="Import Defaults (Blender 5.2)", icon="PREFERENCES")

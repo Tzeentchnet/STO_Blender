@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 from .atrk import count_importable_animations_for_skeletons
 from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages, read_pstr
 from .hogg import StoVfs
+from .index_cache import restore_catalog_state, save_catalog_state
 from .materials import CostumeGeoRecord, StoMaterialResolver
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
@@ -369,7 +370,20 @@ class StoCharacterCatalog:
             return
         self._loaded = True
         self.resolver.ensure_loaded()
+        if restore_catalog_state(self, "characters"):
+            self._load_player_costumes()
+            return
+        self._build()
+        save_catalog_state(self, "characters")
 
+    def _load_player_costumes(self) -> None:
+        if self._player_costumes is None and self.vfs.exists("Bin/Playercostume.Bin"):
+            try:
+                self._player_costumes = PackedStructBin(self.vfs.read_bytes("Bin/Playercostume.Bin"))
+            except Exception:
+                self._player_costumes = None
+
+    def _build(self) -> None:
         mset_by_stem: Dict[str, str] = {}
         for p in self.vfs.mset_paths:
             stem = p.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()

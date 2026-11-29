@@ -9,7 +9,7 @@ Everything here is written from the parser source in [`core/`](../core/) and the
 | Document | Covers | Parser |
 |---|---|---|
 | [Conventions](formats/conventions.md) | Endianness, string encodings, coordinate system, units, path normalization | — |
-| [HOGG archives](formats/hogg.md) | `.hogg` container, DataList + journal, the multi-archive virtual file system | [`core/hogg.py`](../core/hogg.py) |
+| [HOGG archives](formats/hogg.md) | `.hogg` container, DataList + journal, checksums, the multi-archive virtual file system, install discovery, the catalog cache | [`core/hogg.py`](../core/hogg.py), [`core/sto_install.py`](../core/sto_install.py), [`core/index_cache.py`](../core/index_cache.py) |
 | [MSET models](formats/mset.md) | `.mset` model sets: models, LODs, PackData blocks, delta compression, materials, skin weights | [`core/mset.py`](../core/mset.py) |
 | [WTEX / HTEX textures](formats/wtex-htex.md) | `.wtex` / `.htex` containers, DDS payloads, normal-map handling | [`core/wtex.py`](../core/wtex.py) |
 | [Crunch (CRN)](formats/crn.md) | STO's 198-byte Crunch header and the pure-Python CRN→DDS transcoder | [`core/crn.py`](../core/crn.py) |
