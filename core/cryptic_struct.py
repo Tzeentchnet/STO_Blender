@@ -37,6 +37,8 @@ FLOAT_PRECISION = {1: (0.01, 8), 2: (0.1, 6), 3: (1.0, 7), 4: (5.0, 5), 5: (10.0
 # Only fields with a width other than 1 need an entry.
 BIT_WIDTHS: Dict[Tuple[str, str], int] = {
     ("MaterialDrawParsed", "fallback_idx"): 6,
+    # Materials.Bin: 19,869 of 19,871 records end exactly at their length with 8 bits (7 short with 1).
+    ("MaterialData", "MaxReflectResolution"): 8,
 }
 
 
@@ -176,7 +178,8 @@ class BitpackReader:
             return br.read_packed(BIT_WIDTHS.get((owner, fname), 1))
         if tok in (TOK_BOOL, TOK_BOOLFLAG):
             return True  # presence flips the default; no bits stored
-        if tok in _STRING_TYPES and (typ & F_POOL_STRING):
+        if (tok in _STRING_TYPES and (typ & F_POOL_STRING)) or tok == TOK_REFERENCE:
+            # A reference (e.g. MaterialData.PhysicalProperties) is stored as the referent's name.
             return self._read_pooled_string()
         raise StructDecodeError(f"{owner}.{fname}: unsupported bit-packed type {tok}")
 
@@ -255,7 +258,8 @@ class BinaryReader:
 
     Embedded structs are ``u32 size`` + body; optional pointers add a ``u32 present`` before that;
     earrays are ``u32 count`` + elements; U8 is 1 byte, INT16 2 bytes, other scalars 4 bytes
-    (INT64 8), MATPYR 3 floats, strings and references are pstr.
+    (INT64 8), MATPYR 3 floats, strings and references are pstr. A CURRENTFILE field (``FN``) is
+    a u32 index into the file's ``Files1`` list.
     """
 
     def __init__(self, schema: Schema, data: bytes) -> None:
@@ -339,6 +343,8 @@ class BinaryReader:
             return struct.unpack_from("<f", b, o)[0], o + 4
         if tok == TOK_MATPYR:
             return list(struct.unpack_from("<3f", b, o)), o + 12
+        if tok == TOK_CURRENTFILE:
+            return struct.unpack_from("<I", b, o)[0], o + 4
         if tok in _STRING_TYPES or tok == TOK_REFERENCE:
             return _read_pstr(b, o)
         if tok in (TOK_STRUCT, TOK_POLYSTRUCT):

@@ -7,13 +7,15 @@ import logging
 from typing import Dict, Optional, Sequence, Tuple
 
 from ..core.hogg import StoVfs
+from ..core.material_db import MaterialGraph
 from ..core.materials import MaterialTextureSet, StoMaterialResolver
+from .shader_graph_builder import build_graph_material
 from .texture_loader import load_vfs_texture
 
 _LOG = logging.getLogger(__name__)
 
 
-_STO_MATERIAL_VERSION = 7
+_STO_MATERIAL_VERSION = 8
 
 
 def _srgb_u8_to_linear_rgba(rgba_u8: Tuple[int, int, int, int]) -> Tuple[float, float, float, float]:
@@ -219,8 +221,15 @@ def build_blender_material(
     preferred_ctexs: Sequence[str] = (),
     tint_colors: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     skin_color: Optional[Tuple[int, int, int, int]] = None,
+    graph: Optional[MaterialGraph] = None,
+    prefer_htex: bool = True,
 ):
-    """Create a Blender 5.2 Principled BSDF material wired with STO PBR/Glow/Normal/Character textures."""
+    """Create a Blender 5.2 material for an STO material.
+
+    With ``graph`` (the game's shader template, see ``core/material_db.py``) the node tree follows
+    the template's ops and the material's own values. Otherwise a Principled BSDF is wired from the
+    resolved texture channels.
+    """
     import bpy
 
     base_name = (
@@ -236,12 +245,14 @@ def build_blender_material(
     else:
         effective_name = base_name
 
+    mode = "graph" if graph is not None else "channels"
     if reuse_existing:
         existing = bpy.data.materials.get(effective_name)
         if (
             existing is not None
             and existing.get("sto_material_built")
             and existing.get("sto_material_version") == _STO_MATERIAL_VERSION
+            and existing.get("sto_material_mode", "channels") == mode
         ):
             return existing
 
@@ -250,6 +261,19 @@ def build_blender_material(
     mat["sto_material_built"] = True
     mat["sto_material_version"] = _STO_MATERIAL_VERSION
     mat["sto_raw_mat_name"] = mat_name
+    mat["sto_material_mode"] = mode
+
+    if graph is not None and vfs is not None:
+        if _build_from_graph(
+            bpy, mat, graph, vfs,
+            pack_textures=pack_textures, crunch_exe=crunch_exe, tex_cache=tex_cache,
+            tint_colors=tint_colors, skin_color=skin_color, prefer_htex=prefer_htex,
+        ):
+            return mat
+        mat["sto_material_mode"] = "channels"
+        for key in ("sto_template", "sto_graph_flags", "sto_gfx_flags", "sto_approximated_ops"):
+            if key in mat:
+                del mat[key]
 
     nt = mat.node_tree
     nodes = nt.nodes
@@ -513,6 +537,63 @@ def build_blender_material(
     return mat
 
 
+def _build_from_graph(
+    bpy,
+    mat,
+    graph: MaterialGraph,
+    vfs: StoVfs,
+    *,
+    pack_textures: bool,
+    crunch_exe: Optional[str],
+    tex_cache: Optional[Dict[object, object]],
+    tint_colors: Optional[Sequence[Tuple[int, int, int, int]]],
+    skin_color: Optional[Tuple[int, int, int, int]],
+    prefer_htex: bool,
+) -> bool:
+    """Fill ``mat`` from the game's shader graph. False (material left empty) if that fails."""
+
+    def load_image(tex_name: str):
+        low = tex_name.strip().lower()
+        if not low or low in ("0_from_sky_file", "use_pn_tris"):
+            return None
+        vpath = vfs.resolve_texture_path(low, prefer_htex=prefer_htex)
+        if vpath is None:
+            return None
+        try:
+            return load_vfs_texture(
+                vfs,
+                vpath,
+                colorspace="Non-Color",
+                use_alpha=False,
+                pack_into_blend=pack_textures,
+                crunch_exe=crunch_exe,
+                session_cache=tex_cache,
+                raw=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - a broken texture becomes the op's neutral value
+            _LOG.warning("Failed to load STO texture %s: %s", vpath, exc)
+            return None
+
+    # Costume colours are 8-bit; the graph works on raw (gamma-space) values, so no linearisation.
+    colors = [tuple(c / 255.0 for c in q) for q in (tint_colors or ())]
+    if skin_color is not None and "skin" in graph.template.lower():
+        # Skin templates: Color0 is the skin colour; Color1..3 keep the material's own values.
+        colors = [tuple(c / 255.0 for c in skin_color)]
+    try:
+        fps = bpy.context.scene.render.fps / (bpy.context.scene.render.fps_base or 1.0)
+    except Exception:  # noqa: BLE001
+        fps = 30.0
+    try:
+        approx = build_graph_material(mat, graph, load_image=load_image, tint_colors=colors, fps=fps)
+    except Exception as exc:  # noqa: BLE001 - fall back to the channel builder
+        _LOG.warning("Shader graph of %s (%s) could not be built: %s", graph.material, graph.template, exc)
+        mat.node_tree.nodes.clear()
+        return False
+    if approx:
+        _LOG.debug("%s (%s): approximated ops %s", graph.material, graph.template, approx)
+    return True
+
+
 def resolve_and_build_materials(
     material_names: list[str],
     resolver: StoMaterialResolver,
@@ -542,6 +623,9 @@ def resolve_and_build_materials(
             prefer_htex=prefer_htex,
             preferred_ctexs=preferred_ctexs,
         )
+        graph = None
+        if getattr(resolver, "use_shader_graphs", False):
+            graph = resolver.material_graph(tset.resolved_name or mname, preferred_ctexs)
         out[mname] = build_blender_material(
             mname,
             tset,
@@ -552,5 +636,7 @@ def resolve_and_build_materials(
             preferred_ctexs=preferred_ctexs,
             tint_colors=tint_colors,
             skin_color=skin_color,
+            graph=graph,
+            prefer_htex=prefer_htex,
         )
     return out

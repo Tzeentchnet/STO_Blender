@@ -119,6 +119,10 @@ class PackedStructBin:
         self.entries: List[Tuple[str, str, int]] = []
         self._by_name: Dict[str, int] = {}
         self._cache: Dict[int, List[str]] = {}
+        # Materials.Bin only: the leading inline list (plain-binary ShaderTemplate records) as
+        # (offset of the record body in ``leading_blob``, body size).
+        self.leading_blob: bytes = b""
+        self.leading_records: List[Tuple[int, int]] = []
         self._parse(blob, is_materials_bin=is_materials_bin)
 
     def _parse(self, blob: bytes, *, is_materials_bin: bool) -> None:
@@ -130,10 +134,12 @@ class PackedStructBin:
                 return
             (cnt0,) = struct.unpack_from("<I", blob, pos)
             pos += 4
+            self.leading_blob = blob
             for _ in range(cnt0):
                 if pos + 4 > n:
                     return
                 (rsz,) = struct.unpack_from("<I", blob, pos)
+                self.leading_records.append((pos + 4, rsz))
                 pos += 4 + rsz
 
         if pos + 12 > n:
@@ -245,6 +251,39 @@ class PackedStructBin:
             return None
         raw = self._pss_data[ofs // 8 : (nxt_ofs + 7) // 8]
         return int.from_bytes(raw, "little") >> (ofs % 8), nxt_ofs - ofs
+
+    @property
+    def header_bits(self) -> int:
+        """Width of a record's length field: 16 bits (stream version 0), 24 (1) or 28 (2)."""
+        return {0: 16, 1: 24}.get(self._pss_ver, 28)
+
+    def decode_record(self, name_or_index, schema, struct_name: str) -> Optional[dict]:
+        """Decode a whole record as the bit-packed struct ``struct_name`` of ``schema``.
+
+        Layout: ``[L: header_bits] struct... ; at L: packed(1) n, n string refs`` (the same as a
+        zone's PackedStructStream block, see ``docs/formats/zones.md``). Returns None for an unknown
+        name. Raises ``StructDecodeError`` when the record does not decode to exactly ``L`` bits.
+        """
+        from .cryptic_struct import BitReader, BitpackReader, StructDecodeError, read_string_ref_list
+
+        idx = name_or_index if isinstance(name_or_index, int) else self._by_name.get(name_or_index.strip().lower())
+        if idx is None or not 0 <= idx < len(self.entries):
+            return None
+        ofs = self.entries[idx][2]
+        nxt_ofs = self.entries[idx + 1][2] if idx + 1 < len(self.entries) else len(self._pss_data) * 8
+        br = BitReader(self._pss_data[ofs // 8 : (nxt_ofs + 7) // 8], ofs % 8)
+        start = br.pos
+        length = br.read(self.header_bits)
+        body = br.pos
+        br.pos = start + length
+        refs = read_string_ref_list(br, br.read_packed(1))
+        strs = self._strs
+        struct_strings = [strs[r] if 0 <= r < len(strs) else "" for r in refs]
+        br.pos = body
+        out = BitpackReader(schema, br, struct_strings).read_struct(struct_name)
+        if br.pos != start + length:
+            raise StructDecodeError(f"{struct_name} {self.entries[idx][0]!r}: ended at bit {br.pos - start}, expected {length}")
+        return out
 
     def _decode_slice(self, ofs: int, nxt_ofs: int) -> List[str]:
         pss_data = self._pss_data

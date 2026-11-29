@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .cryptic_bin import PackedStructBin, iter_inline_records, read_pstr
 from .hogg import StoVfs
+from .material_db import MaterialDatabase, MaterialGraph
 
 # Known STO texture channel suffixes (ordered longest-first where needed)
 _DIFFUSE_SUFFIXES = ("_d", "_diff", "_diffuse", "_albedo", "_color")
@@ -245,6 +246,10 @@ class StoMaterialResolver:
 
     def __init__(self, vfs: StoVfs) -> None:
         self.vfs = vfs
+        # Build materials from the game's shader-template graphs (``core/material_db.py``) when
+        # the material has one; otherwise (or when False) use the texture-channel heuristics below.
+        self.use_shader_graphs = True
+        self._material_db: Optional[MaterialDatabase] = None
         self._mat_index: Dict[str, List[str]] = {}
         self._materials_bin: Optional[PackedStructBin] = None
         self._cmat_bin: Optional[PackedStructBin] = None
@@ -341,6 +346,23 @@ class StoMaterialResolver:
                 self._cgeo_by_mset.setdefault(mset_name.lower(), []).append(cgeo)
             if model_name:
                 self._cgeo_by_model.setdefault(model_name.lower(), []).append(cgeo)
+
+    @property
+    def material_db(self) -> MaterialDatabase:
+        """Shader templates and decoded material records (shares this resolver's Materials.Bin)."""
+        if self._material_db is None:
+            self.ensure_loaded()
+            self._material_db = MaterialDatabase(self.vfs, self._materials_bin)
+        return self._material_db
+
+    def material_graph(self, name: str, preferred_ctexs: Sequence[str] = ()) -> Optional[MaterialGraph]:
+        """The game's shader graph for a resolved material (Materials.Bin or CMAT name), or None."""
+        if not name or is_placeholder_material(name):
+            return None
+        try:
+            return self.material_db.resolve_graph(name, preferred_ctexs)
+        except Exception:  # noqa: BLE001 - a graph that cannot be resolved falls back to heuristics
+            return None
 
     def get_cgeo(self, name: str) -> Optional[CostumeGeoRecord]:
         self.ensure_loaded()

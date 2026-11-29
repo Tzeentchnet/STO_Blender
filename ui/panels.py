@@ -251,6 +251,14 @@ class StoImporterSceneProps(PropertyGroup):
     import_vertex_colors: BoolProperty(name="Vertex Colors", default=True)
     import_weights: BoolProperty(name="Bone Weights", default=True)
     prefer_htex: BoolProperty(name="Prefer High-Res (.htex)", default=True)
+    game_shader_graphs: BoolProperty(
+        name="Game Shader Graphs",
+        description=(
+            "Build each material from the game's own shader template and material values "
+            "(Materials.Bin). Off: a simplified Principled BSDF wired from the texture channels"
+        ),
+        default=True,
+    )
     pack_textures: BoolProperty(name="Pack Textures (.blend)", default=True)
     include_winpods: BoolProperty(name="Include Windows/Winpods", default=True)
     include_decals: BoolProperty(name="Include Decals/Nameplates", default=False)
@@ -475,6 +483,7 @@ class STO_PT_main_panel(Panel):
         col.prop(props, "import_scale")
         col.prop(props, "lod_index")
         col.prop(props, "import_materials")
+        col.prop(props, "game_shader_graphs")
         col.prop(props, "prefer_htex")
         col.prop(props, "pack_textures")
         col.prop(props, "skip_hidden_meshes")

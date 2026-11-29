@@ -54,9 +54,22 @@ repeat:   2-bit code 01, then f32 (LE)      one per component
 
 So a `Float 2` input such as `Scale = (7, 7)` takes 13 + 2 × 34 + 2 = 83 bits, and a default `Float 1` input takes 15. Texture inputs use a different, undecoded layout, so `decode_leading_float_inputs` ([`core/terrain.py`](../../core/terrain.py)) stops at the first non-float input. That covers terrain materials, where `Scale` is always preceded by nothing or by `SpecularExponent, SpecularValue`. It reads the `Scale` of all 270 `Terrainmaterial` records with every header matching. The op's input names, types and defaults are in the game's `shaders/operations/*.op` files.
 
+### Whole records (schema-decoded)
+
+Each record is a whole bit-packed struct, decoded with the client's ParseTables (`core/material_schema.py`) by `PackedStructBin.decode_record`. The record starts with its length `L` in **16 bits** (stream version 0, Materials.Bin), 24 bits (version 1) or **28 bits** (version 2: Costumetexture.Bin, Costumematerial.Bin, Playercostume.Bin). The struct follows, then at `L` the string list described above. Struct encoding is as in [Maps / zones](zones.md#bit-packed-encoding-packedstructstream). In addition, a reference field (`TOK_REFERENCE`, e.g. `PhysicalProperties`) is stored as a pooled string, and `MaterialData.MaxReflectResolution` is 8 bits wide. The plain-binary templates in the leading list store `FN` (CurrentFile) as a u32 index into `Files1`.
+
+| Database | Struct | Records | Decode exactly |
+|---|---|---|---|
+| `Materials.Bin` leading list | `ShaderTemplate` (plain binary) | 607 | 607 |
+| `Materials.Bin` | `MaterialData` | 19,871 | 19,869 |
+| `Costumetexture.Bin` | `PCTextureDef` | 4,975 | 4,975 |
+| `Costumematerial.Bin` | `PCMaterialDef` | 6,403 | 6,403 |
+
+What the fields mean, and how the importer uses them, is on [Materials & textures](materials.md#shader-templates-and-material-values). The op-input bit layout above is the `OperationValue` list of `MaterialData`, read by position (the terrain importer still uses that shortcut).
+
 ## Costumematerial.Bin (CMAT)
 
-**Body:** PSS. A costume material ("CMAT") is named in `Playercostume` / `Costumegeometry` records. Its string list after `[0]` (name, scope, `.Cmat` path, `M.*` message key, `Trim_*`) mixes:
+**Body:** PSS (`PCMaterialDef`: `Material` = the Materials.Bin material it draws, default CTEXs, allowed `Texture` list; see above). A costume material ("CMAT") is named in `Playercostume` / `Costumegeometry` records. The channel fallback reads only its string list. Its string list after `[0]` (name, scope, `.Cmat` path, `M.*` message key, `Trim_*`) mixes:
 
 * **CTEX names** (found in `Costumetexture.Bin`),
 * **Materials.Bin names** (the underlying shader material), and
@@ -66,7 +79,7 @@ So a `Float 2` input such as `Scale = (7, 7)` takes 13 + 2 × 34 + 2 = 83 bits, 
 
 ## Costumetexture.Bin (CTEX)
 
-**Body:** PSS. A CTEX names the textures for one costume texture set. Its string list contains `Default_*` **template placeholders**, each followed by the real texture for that slot:
+**Body:** PSS (`PCTextureDef`: `OrigTexture` → `NewTexture` plus `ExtraTexture` pairs, the swaps the shader-graph path applies). A CTEX names the textures for one costume texture set. The channel fallback reads it by string order: its string list contains `Default_*` **template placeholders**, each followed by the real texture for that slot:
 
 | Placeholder prefix | Next texture goes to |
 |---|---|

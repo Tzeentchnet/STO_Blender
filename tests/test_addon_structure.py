@@ -404,7 +404,7 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
         ("ship_mat_bau_baud1_type1_s.htex", "Non-Color", False): img_s,
     }
     mat_bau = build_blender_material("Ship_Mat_Bau_Baud1_Type1", tset_bau, _FakeVfs(), tex_cache=bau_cache)
-    assert mat_bau.get("sto_material_version") == 7
+    assert mat_bau.get("sto_material_version") == 8
     bsdf_bau = next(n for n in mat_bau.node_tree.nodes if n.type == "ShaderNodeBsdfPrincipled")
     linked_dsts = {dst for _src, dst in mat_bau.node_tree.links}
     assert bsdf_bau.inputs["Base Color"] in linked_dsts

@@ -1,0 +1,1121 @@
+"""Build Blender node trees from STO shader-template graphs.
+
+A :class:`core.material_db.MaterialGraph` is the game's own material description: a graph of
+shader ops ending in an ``Output`` op. This module translates each op into Blender nodes following
+its HLSL in ``shaders/d3d/ops/<op>.phl`` (shipped with the client), then maps the ``Output`` op's
+inputs onto a Principled BSDF the way ``output.phl`` and ``standard.lightingmodel`` combine them.
+
+Values are float4, as in the shaders. Each value is held as an ``xyz`` part (a 3-tuple or a vector
+socket) and a ``w`` part (a float or a float socket), built lazily, so a channel nobody reads
+creates no nodes, and constant sub-expressions are folded in Python.
+
+The graph's maths runs on raw texel values (textures load as Non-Color), as in the game. The
+colour outputs (LitColor, UnlitColor, SpecularColor) are converted to linear with a Gamma 2.2 node,
+the same convention as the terrain shader (see ``docs/formats/terrain.md``).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections import Counter
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from ..core.material_db import (
+    REFLECTION_NONE,
+    GraphOp,
+    MaterialGraph,
+)
+
+_LOG = logging.getLogger(__name__)
+
+UV_LAYER_NAMES = ("UVMap", "UVMap_2")
+VERTEX_COLOR_NAME = "Color"
+# Game tangent space vs. Blender's (bitangent = cross(N, T) along +V in Blender's flipped UVs).
+NORMAL_FLIP_GREEN = False
+GAMMA = 2.2
+
+_VEC_FOLD = {
+    "ADD": lambda a, b: a + b,
+    "SUBTRACT": lambda a, b: a - b,
+    "MULTIPLY": lambda a, b: a * b,
+    "DIVIDE": lambda a, b: a / b if b else 0.0,
+    "MINIMUM": min,
+    "MAXIMUM": max,
+    "POWER": lambda a, b: (a**b) if (a > 0 or float(b).is_integer()) and not (a == 0 and b < 0) else 0.0,
+}
+# Blender Math node operation name for each VectorMath one, where they differ.
+_FLOAT_OP = {"FRACTION": "FRACT"}
+
+
+def _fold1(op: str, a: float) -> float:
+    if op == "FLOOR":
+        return float(math.floor(a))
+    if op in ("FRACTION", "FRACT"):
+        return a - math.floor(a)
+    if op == "ABSOLUTE":
+        return abs(a)
+    if op == "SQRT":
+        return math.sqrt(a) if a > 0 else 0.0
+    if op == "SINE":
+        return math.sin(a)
+    if op == "COSINE":
+        return math.cos(a)
+    raise KeyError(op)
+
+
+def _is_const(x) -> bool:
+    return isinstance(x, (tuple, float, int))
+
+
+class Val:
+    """A float4 value: ``xyz`` (3-tuple or vector socket) and ``w`` (float or socket), built on demand."""
+
+    __slots__ = ("_xyz", "_w", "native_uv")
+
+    def __init__(self, xyz, w, native_uv=None) -> None:
+        self._xyz = xyz
+        self._w = w
+        self.native_uv = native_uv  # a Blender UV socket when this value is an untouched texcoord
+
+    def xyz(self):
+        if callable(self._xyz):
+            self._xyz = self._xyz()
+        return self._xyz
+
+    def w(self):
+        if callable(self._w):
+            self._w = self._w()
+        return self._w
+
+    @staticmethod
+    def const(v: Sequence[float]) -> "Val":
+        v = tuple(float(x) for x in v) + (0.0,) * 4
+        return Val((v[0], v[1], v[2]), v[3])
+
+    @staticmethod
+    def splat(s: float) -> "Val":
+        s = float(s)
+        return Val((s, s, s), s)
+
+
+ZERO = (0.0, 0.0, 0.0)
+
+
+class GraphTranslator:
+    """Translate one :class:`MaterialGraph` into the nodes of a Blender material."""
+
+    def __init__(
+        self,
+        mat,
+        graph: MaterialGraph,
+        *,
+        load_image: Callable[[str], object],
+        tint_colors: Optional[Sequence[Tuple[float, float, float, float]]] = None,
+        fps: float = 30.0,
+    ) -> None:
+        self.mat = mat
+        self.graph = graph
+        self.nodes = mat.node_tree.nodes
+        self.links = mat.node_tree.links
+        self.load_image = load_image
+        self.tint_colors = list(tint_colors or ())
+        self.fps = float(fps) or 30.0
+        self.unsupported: Counter = Counter()
+        self._cache: Dict[Tuple[str, str], Val] = {}
+        self._busy: set = set()
+        self._sep: Dict[int, object] = {}
+        self._uv: Dict[int, Val] = {}
+        self._time: Optional[Val] = None
+        self._color0: Optional[Val] = None
+        self._img_nodes: Dict[Tuple[int, int], object] = {}
+
+    # -- node primitives -------------------------------------------------------------------------
+
+    def _new(self, kind: str, label: str = ""):
+        n = self.nodes.new(kind)
+        if label:
+            n.label = label
+        return n
+
+    def _link(self, src, dst) -> None:
+        self.links.new(src, dst)
+
+    def _set(self, sock, value) -> None:
+        if _is_const(value):
+            if isinstance(value, tuple):
+                if len(sock.default_value) == 4:
+                    sock.default_value = (*value[:3], 1.0)
+                else:
+                    sock.default_value = value[:3]
+            else:
+                sock.default_value = float(value)
+        else:
+            self._link(value, sock)
+
+    def vec(self, op: str, *args):
+        """VectorMath ``op`` on 3-tuples/sockets, folded when every argument is constant."""
+        if all(_is_const(a) for a in args):
+            if len(args) == 1:
+                return tuple(_fold1(op, a) for a in args[0])
+            if op == "MULTIPLY_ADD":
+                a, b, c = args
+                return tuple(x * y + z for x, y, z in zip(a, b, c))
+            f = _VEC_FOLD[op]
+            return tuple(f(x, y) for x, y in zip(args[0], args[1]))
+        # Cheap identities
+        if len(args) == 2:
+            a, b = args
+            if op == "MULTIPLY" and b == (1.0, 1.0, 1.0):
+                return a
+            if op == "MULTIPLY" and a == (1.0, 1.0, 1.0):
+                return b
+            if op in ("ADD", "SUBTRACT") and b == ZERO:
+                return a
+            if op == "ADD" and a == ZERO:
+                return b
+        n = self._new("ShaderNodeVectorMath")
+        n.operation = op
+        for i, a in enumerate(args):
+            self._set(n.inputs[i], a)
+        return n.outputs[0]
+
+    def flt(self, op: str, *args, clamp: bool = False):
+        """Math ``op`` on floats/sockets, folded when every argument is constant."""
+        op = _FLOAT_OP.get(op, op)
+        if all(_is_const(a) for a in args):
+            if len(args) == 1:
+                r = _fold1(op, float(args[0]))
+            elif op == "MULTIPLY_ADD":
+                r = float(args[0]) * float(args[1]) + float(args[2])
+            elif op == "GREATER_THAN":
+                r = 1.0 if float(args[0]) > float(args[1]) else 0.0
+            elif op == "LESS_THAN":
+                r = 1.0 if float(args[0]) < float(args[1]) else 0.0
+            else:
+                r = float(_VEC_FOLD[op](float(args[0]), float(args[1])))
+            return min(1.0, max(0.0, r)) if clamp else r
+        if len(args) == 2 and not clamp:
+            a, b = args
+            if op == "MULTIPLY" and b == 1.0:
+                return a
+            if op == "MULTIPLY" and a == 1.0:
+                return b
+            if op in ("ADD", "SUBTRACT") and b == 0.0:
+                return a
+        n = self._new("ShaderNodeMath")
+        n.operation = op
+        n.use_clamp = clamp
+        for i, a in enumerate(args):
+            self._set(n.inputs[i], a)
+        return n.outputs[0]
+
+    def comp(self, v: Val, i: int):
+        """Scalar channel ``i`` (0..3) of ``v``."""
+        if i == 3:
+            return v.w()
+        xyz = v.xyz()
+        if _is_const(xyz):
+            return float(xyz[i])
+        key = xyz.as_pointer()
+        sep = self._sep.get(key)
+        if sep is None:
+            sep = self._new("ShaderNodeSeparateXYZ")
+            self._link(xyz, sep.inputs[0])
+            self._sep[key] = sep
+        return sep.outputs[i]
+
+    def combine(self, x, y, z):
+        if _is_const(x) and _is_const(y) and _is_const(z):
+            return (float(x), float(y), float(z))
+        n = self._new("ShaderNodeCombineXYZ")
+        for i, c in enumerate((x, y, z)):
+            self._set(n.inputs[i], c)
+        return n.outputs[0]
+
+    def dot3(self, a, b):
+        """3-component dot product of 3-tuples/sockets (a float or a float socket)."""
+        if _is_const(a) and _is_const(b):
+            return float(sum(x * y for x, y in zip(a, b)))
+        return self.vec("DOT_PRODUCT", a, b).node.outputs["Value"]
+
+    def splat3(self, s):
+        return (float(s),) * 3 if _is_const(s) else self.combine(s, s, s)
+
+    # -- value-level helpers ---------------------------------------------------------------------
+
+    def v_bin(self, op: str, a: Val, b: Val) -> Val:
+        return Val(lambda: self.vec(op, a.xyz(), b.xyz()), lambda: self.flt(op, a.w(), b.w()))
+
+    def v_un(self, op: str, a: Val) -> Val:
+        return Val(lambda: self.vec(op, a.xyz()), lambda: self.flt(op, a.w()))
+
+    def v_madd(self, a: Val, b: Val, c: Val) -> Val:
+        return Val(
+            lambda: self.vec("MULTIPLY_ADD", a.xyz(), b.xyz(), c.xyz()),
+            lambda: self.flt("MULTIPLY_ADD", a.w(), b.w(), c.w()),
+        )
+
+    def v_lerp(self, b: Val, a: Val, wgt: Val) -> Val:
+        """HLSL ``lerp(b, a, wgt)`` = ``b + (a - b) * wgt``."""
+        return self.v_madd(self.v_bin("SUBTRACT", a, b), wgt, b)
+
+    def v_clamp01(self, a: Val) -> Val:
+        return self.v_bin("MINIMUM", self.v_bin("MAXIMUM", a, Val.splat(0.0)), Val.splat(1.0))
+
+    def v_scalar(self, s) -> Val:
+        return Val(lambda: self.splat3(s), s)
+
+    def swizzle(self, v: Val, sw: Tuple[int, int, int, int]) -> Val:
+        if tuple(sw) == (0, 1, 2, 3):
+            return v
+        if sw[0] == sw[1] == sw[2]:
+            return Val(lambda: self.splat3(self.comp(v, sw[0])), lambda: self.comp(v, sw[3]))
+        return Val(
+            lambda: self.combine(self.comp(v, sw[0]), self.comp(v, sw[1]), self.comp(v, sw[2])),
+            lambda: self.comp(v, sw[3]),
+        )
+
+    # -- engine-provided inputs ------------------------------------------------------------------
+
+    def uv(self, index: int) -> Val:
+        index = 1 if index == 1 else 0
+        v = self._uv.get(index)
+        if v is None:
+            node = self._new("ShaderNodeUVMap", f"TexCoord{index}")
+            node.uv_map = UV_LAYER_NAMES[index]
+            native = node.outputs["UV"]
+            # Game UV = (u, 1 - v) of Blender's UV (the importer flips V)
+            v = Val(lambda: self.vec("MULTIPLY_ADD", native, (1.0, -1.0, 0.0), (0.0, 1.0, 0.0)), 0.0, native)
+            self._uv[index] = v
+        return v
+
+    def time(self) -> Val:
+        """Seconds, driven by the scene frame (the game's looping global timer)."""
+        if self._time is None:
+            node = self._new("ShaderNodeValue", "Time (s)")
+            sock = node.outputs[0]
+            try:
+                fcurve = sock.driver_add("default_value")
+                fcurve.driver.type = "SCRIPTED"
+                fcurve.driver.expression = f"frame / {self.fps:g}"
+            except Exception:  # noqa: BLE001 - drivers unavailable: static time 0
+                sock.default_value = 0.0
+            self._time = self.v_scalar(sock)
+        return self._time
+
+    def color0(self) -> Val:
+        """``Color0``: the vertex colour (costume colour 0 when the costume supplies one)."""
+        if self._color0 is None:
+            if self.tint_colors:
+                self._color0 = Val.const(self.tint_colors[0])
+            else:
+                node = self._new("ShaderNodeAttribute", "Color0 (vertex colour)")
+                node.attribute_type = "GEOMETRY"
+                node.attribute_name = VERTEX_COLOR_NAME
+                self._color0 = Val(node.outputs["Vector"], node.outputs["Alpha"])
+        return self._color0
+
+    # -- graph walking ---------------------------------------------------------------------------
+
+    def inp(self, op: GraphOp, name: str, count: int = 4) -> Val:
+        """Value of ``op``'s input ``name``: its edge, else its engine default, else its constant."""
+        edge = op.edges.get(name.lower())
+        if edge is not None:
+            return self.swizzle(self.out(edge.source, edge.output), edge.swizzle)
+        dt = op.default_type(name)
+        if dt.startswith("texcoord"):
+            return self.uv(1 if dt == "texcoord1" else 0)
+        if dt == "time":
+            return self.time()
+        if dt == "color0":
+            return self.color0()
+        idef = op.defn.inputs.get(name.lower()) if op.defn is not None else None
+        n = idef.count if idef is not None else count
+        vals = op.value(name, max(n, 1))
+        if n == 1:
+            return Val.splat(vals[0])  # HLSL promotes a float1 to all four components
+        return Val.const(vals)
+
+    def connected(self, op: GraphOp, name: str) -> bool:
+        return name.lower() in op.edges
+
+    def out(self, op_name: str, output: str) -> Val:
+        key = (op_name, output)
+        v = self._cache.get(key)
+        if v is not None:
+            return v
+        op = self.graph.ops.get(op_name)
+        if op is None or key in self._busy:
+            return Val.splat(0.0)
+        self._busy.add(key)
+        try:
+            handler = _HANDLERS.get(op.op_type)
+            v = handler(self, op, output) if handler is not None else None
+            if v is None:
+                v = self._unsupported(op)
+            if op.defn is not None:
+                odef = op.defn.outputs.get(output)
+                if odef is not None and odef[1] == 1:
+                    s = self.comp(v, 0)
+                    v = self.v_scalar(s)
+        finally:
+            self._busy.discard(key)
+        self._cache[key] = v
+        return v
+
+    def _unsupported(self, op: GraphOp) -> Val:
+        """Pass the op's main input through (or 0) for op types without a translation."""
+        self.unsupported[op.op_type] += 1
+        for name in ("a", "input", "diffuse", "value", "texturein", "color", "normal"):
+            if name in op.edges:
+                return self.inp(op, name)
+        if op.edges:
+            return self.inp(op, next(iter(op.edges)))
+        return Val((0.0, 0.0, 0.0), 1.0)
+
+    # -- textures --------------------------------------------------------------------------------
+
+    def _texture_input_name(self, op: GraphOp) -> str:
+        if op.defn is not None:
+            for key, idef in op.defn.inputs.items():
+                kind = idef.kind.lower()
+                if kind.startswith("texture") and "sampler" not in kind and "isdxt5nm" not in kind:
+                    return key
+        return "texture"
+
+    def sample(self, op: GraphOp, tc: Val, *, normal: bool = False) -> Val:
+        """``sampleTex`` of the op's texture at game UV ``tc``: ``Val(rgb, a)`` of raw texels."""
+        tex_name = op.texture(self._texture_input_name(op))
+        img = self.load_image(tex_name) if tex_name else None
+        if img is None:
+            low = tex_name.lower()
+            if normal or low.endswith(("_n", "_nx", "_ns")):
+                return Val((0.5, 0.5, 1.0), 0.5)  # flat normal, also as DXT5nm (A = G = 0.5)
+            if "black" in low:
+                return Val(ZERO, 0.0)
+            return Val((1.0, 1.0, 1.0), 1.0)
+        uv_sock = tc.native_uv if tc.native_uv is not None else self.vec(
+            "MULTIPLY_ADD", tc.xyz(), (1.0, -1.0, 0.0), (0.0, 1.0, 0.0)
+        )
+        key = (img.as_pointer(), uv_sock if _is_const(uv_sock) else uv_sock.as_pointer())
+        node = self._img_nodes.get(key)
+        if node is None:
+            node = self._new("ShaderNodeTexImage", op.name)
+            node.image = img
+            node.extension = "REPEAT"
+            self._set(node.inputs["Vector"], uv_sock)
+            self._img_nodes[key] = node
+        return Val(node.outputs["Color"], node.outputs["Alpha"])
+
+    def range_expand(self, v: Val) -> Val:
+        return Val(lambda: self.vec("MULTIPLY_ADD", v.xyz(), (2.0, 2.0, 2.0), (-1.0, -1.0, -1.0)), v.w)
+
+    def reconstruct_z(self, x, y):
+        """``(x, y, sqrt(saturate(1 - x² - y²)))``."""
+        xx = self.flt("MULTIPLY", x, x)
+        yy = self.flt("MULTIPLY", y, y)
+        zz = self.flt("SUBTRACT", self.flt("SUBTRACT", 1.0, xx), yy, clamp=True)
+        return self.combine(x, y, self.flt("SQRT", zz))
+
+    # -- Output ----------------------------------------------------------------------------------
+
+    def build_output(self, bsdf, out_node) -> None:
+        g = self.graph
+        op = g.output_op
+        if op is None:
+            return
+
+        def gamma(xyz):
+            if _is_const(xyz):
+                return tuple(max(0.0, c) ** GAMMA for c in xyz)
+            n = self._new("ShaderNodeGamma", "to linear")
+            self._link(xyz, n.inputs["Color"])
+            n.inputs["Gamma"].default_value = GAMMA
+            return n.outputs["Color"]
+
+        lit = self.inp(op, "LitColor", 3).xyz()
+        unlit = self.inp(op, "UnlitColor", 3).xyz() if self.connected(op, "UnlitColor") else ZERO
+
+        # Alpha: blended, cut out at AlphaRef (step), or opaque (OPAQUE when Alpha is a constant).
+        alpha = None
+        if self.connected(op, "Alpha"):
+            a = self.comp(self.inp(op, "Alpha"), 3)
+            ref = self.comp(self.inp(op, "AlphaRef", 1), 0)
+            if g.alpha_blended:
+                alpha = self.flt("MINIMUM", self.flt("MAXIMUM", a, 0.0), 1.0)
+            elif g.alpha_cutout:
+                alpha = self.flt("GREATER_THAN", a, self.flt("SUBTRACT", ref, 1e-4))
+            if _is_const(alpha) and float(alpha) >= 1.0:
+                alpha = None
+
+        if g.additive or g.unlit:
+            # Unlit / additive: the colour is emitted as-is (additive adds onto what is behind).
+            emit = self.vec("ADD", lit, unlit)
+            if g.additive:
+                if alpha is not None:
+                    emit = self.vec("MULTIPLY", emit, self.splat3(alpha))
+                em = self._new("ShaderNodeEmission")
+                self._set(em.inputs["Color"], gamma(emit))
+                tr = self._new("ShaderNodeBsdfTransparent")
+                add = self._new("ShaderNodeAddShader")
+                self._link(tr.outputs[0], add.inputs[0])
+                self._link(em.outputs[0], add.inputs[1])
+                self._link(add.outputs[0], out_node.inputs["Surface"])
+                self._set_render_method(blended=True)
+                return
+            self._set(bsdf.inputs["Base Color"], (0.0, 0.0, 0.0))
+            self._set(bsdf.inputs["Emission Color"], gamma(emit))
+            bsdf.inputs["Emission Strength"].default_value = 1.0
+        else:
+            self._set(bsdf.inputs["Base Color"], gamma(lit))
+            if not (_is_const(unlit) and unlit == ZERO):
+                self._set(bsdf.inputs["Emission Color"], gamma(unlit))
+                bsdf.inputs["Emission Strength"].default_value = 1.0
+
+        if alpha is not None:
+            self._set(bsdf.inputs["Alpha"], alpha)
+            # Decals sit on top of other geometry: dithered alpha needs no sorting against it.
+            self._set_render_method(blended=g.alpha_blended and not g.decal)
+
+        # Normal (tangent space, -1..1)
+        if self.connected(op, "Normal"):
+            n_ts = self.inp(op, "Normal", 3).xyz()
+            if NORMAL_FLIP_GREEN:
+                n_ts = self.vec("MULTIPLY", n_ts, (1.0, -1.0, 1.0))
+            col = self.vec("MULTIPLY_ADD", n_ts, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+            if not _is_const(col):
+                nm = self._new("ShaderNodeNormalMap")
+                nm.space = "TANGENT"
+                nm.uv_map = UV_LAYER_NAMES[0]
+                self._link(col, nm.inputs["Color"])
+                self._link(nm.outputs["Normal"], bsdf.inputs["Normal"])
+
+        # Specular: Blinn-Phong spec_color = SpecularValue * SpecularColor, power = clamp(exp * 128, 0.25, 128).
+        # IOR Level 1 doubles the dielectric F0 (0.08): full game specular maps to level 1.
+        spec_val = self.comp(self.inp(op, "SpecularValue", 1), 0)
+        spec_col = self.inp(op, "SpecularColor", 3).xyz()
+        spec_col_lin = gamma(spec_col)
+        peak = self._max3(spec_col_lin)
+        level = self.flt("MULTIPLY", spec_val, peak, clamp=True)
+        self._set(bsdf.inputs["Specular IOR Level"], level)
+        if not (_is_const(spec_col_lin) and spec_col_lin == (1.0, 1.0, 1.0)):
+            tint = self.vec("DIVIDE", spec_col_lin, self.splat3(self.flt("MAXIMUM", peak, 1e-4)))
+            self._set(bsdf.inputs["Specular Tint"], tint)
+        exp = self.comp(self.inp(op, "SpecularExponent", 1), 0)
+        power = self.flt("MINIMUM", self.flt("MAXIMUM", self.flt("MULTIPLY", exp, 128.0), 0.25), 128.0)
+        # Beckmann/GGX alpha ~ sqrt(2 / (n + 2)); Blender roughness = sqrt(alpha)
+        rough = self.flt("POWER", self.flt("DIVIDE", 2.0, self.flt("ADD", power, 2.0)), 0.25)
+        self._set(bsdf.inputs["Roughness"], self.flt("MAXIMUM", rough, 0.3) if not _is_const(rough) else max(0.3, rough))
+
+        # Reflection (output.phl): reflection_weight = RW * (1 - RAP) blends albedo towards albedo * env,
+        # like a metal tinted by the albedo -> Metallic. reflection_add_weight = RW * RAP adds env * weight
+        # on top, untinted and without Fresnel -> a clear coat whose F0 equals that weight.
+        if g.reflection != REFLECTION_NONE and self.connected(op, "ReflectionWeight"):
+            rw_in = self.comp(self.inp(op, "ReflectionWeight", 1), 0)
+            rap = self.flt("MINIMUM", self.flt("MAXIMUM", self.comp(self.inp(op, "ReflectionAddPercent", 1), 0), 0.0), 1.0)
+            rw = self.flt("MULTIPLY", rw_in, self.flt("SUBTRACT", 1.0, rap), clamp=True)
+            radd = self.flt("MULTIPLY", rw_in, rap, clamp=True)
+            if not (_is_const(rw) and rw == 0.0):
+                self._set(bsdf.inputs["Metallic"], rw)
+            if not (_is_const(radd) and radd == 0.0):
+                # F0 = ((n - 1) / (n + 1))^2  =>  n = (1 + sqrt(F0)) / (1 - sqrt(F0)); F0 capped at 0.81
+                root = self.flt("SQRT", self.flt("MINIMUM", radd, 0.81))
+                ior = self.flt("DIVIDE", self.flt("ADD", 1.0, root), self.flt("SUBTRACT", 1.0, root))
+                bsdf.inputs["Coat Weight"].default_value = 1.0
+                self._set(bsdf.inputs["Coat IOR"], ior)
+                bias = self.comp(self.inp(op, "ReflectionMIPBias", 1), 0)
+                # mip bias 0 = sharp mirror; ~10 = fully blurred
+                self._set(bsdf.inputs["Coat Roughness"], self.flt("MULTIPLY", bias, 0.08, clamp=True))
+
+    def _max3(self, xyz):
+        if _is_const(xyz):
+            return max(xyz)
+        return self.flt("MAXIMUM", self.flt("MAXIMUM", self.comp(Val(xyz, 0.0), 0), self.comp(Val(xyz, 0.0), 1)), self.comp(Val(xyz, 0.0), 2))
+
+    def _set_render_method(self, *, blended: bool) -> None:
+        mat = self.mat
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED" if blended else "DITHERED"
+        elif hasattr(mat, "blend_method"):
+            mat.blend_method = "BLEND" if blended else "CLIP"
+
+
+# ---------------------------------------------------------------------------------------------
+# Op translations (shaders/d3d/ops/<op>.phl)
+# ---------------------------------------------------------------------------------------------
+
+_HANDLERS: Dict[str, Callable[[GraphTranslator, GraphOp, str], Optional[Val]]] = {}
+
+
+def _op(*names: str):
+    def deco(fn):
+        for n in names:
+            _HANDLERS[n] = fn
+        return fn
+
+    return deco
+
+
+@_op("multiply")
+def _multiply(t: GraphTranslator, op: GraphOp, out: str):
+    return t.v_bin("MULTIPLY", t.inp(op, "A"), t.inp(op, "B"))
+
+
+@_op("add")
+def _add(t, op, out):
+    return t.v_bin("ADD", t.inp(op, "A"), t.inp(op, "B"))
+
+
+@_op("subtract", "subtract_ignorealpha")
+def _subtract(t, op, out):
+    v = t.v_bin("SUBTRACT", t.inp(op, "A"), t.inp(op, "B"))
+    return Val(v.xyz, 1.0) if op.op_type.endswith("ignorealpha") else v
+
+
+@_op("divide")
+def _divide(t, op, out):
+    return t.v_bin("DIVIDE", t.inp(op, "A"), t.v_bin("MAXIMUM", t.inp(op, "B"), Val.splat(0.01)))
+
+
+@_op("min")
+def _min(t, op, out):
+    return t.v_bin("MINIMUM", t.inp(op, "A"), t.inp(op, "B"))
+
+
+@_op("max")
+def _max(t, op, out):
+    return t.v_bin("MAXIMUM", t.inp(op, "A"), t.inp(op, "B"))
+
+
+@_op("invert")
+def _invert(t, op, out):
+    return t.v_bin("SUBTRACT", Val.splat(1.0), t.inp(op, "A"))
+
+
+@_op("negate")
+def _negate(t, op, out):
+    return t.v_bin("SUBTRACT", Val.splat(0.0), t.inp(op, "A"))
+
+
+@_op("multiplyadd")
+def _multiplyadd(t, op, out):
+    return t.v_madd(t.inp(op, "Input"), t.inp(op, "Scale"), t.inp(op, "Offset"))
+
+
+@_op("lerp", "lerp_ignorealpha")
+def _lerp(t, op, out):
+    v = t.v_lerp(t.inp(op, "B"), t.inp(op, "A"), t.inp(op, "Weight"))
+    return Val(v.xyz, 1.0) if op.op_type.endswith("ignorealpha") else v
+
+
+@_op("lerp4")
+def _lerp4(t, op, out):
+    w = t.inp(op, "Weight")
+    acc = None
+    for i, name in enumerate("ABCD"):
+        term = t.v_bin("MULTIPLY", t.v_scalar(t.comp(w, i)), t.inp(op, name))
+        acc = term if acc is None else t.v_bin("ADD", acc, term)
+    return acc
+
+
+@_op("clamp", "saturate", "clamp_dynamic")
+def _clamp(t, op, out):
+    return t.v_clamp01(t.inp(op, "A"))
+
+
+@_op("power")
+def _power(t, op, out):
+    b, e = t.inp(op, "Base"), t.inp(op, "Exponent")
+    return Val(
+        lambda: t.combine(*(t.flt("POWER", t.comp(b, i), t.comp(e, i)) for i in range(3))),
+        lambda: t.flt("POWER", b.w(), e.w()),
+    )
+
+
+@_op("frac")
+def _frac(t, op, out):
+    return t.v_un("FRACTION", t.inp(op, "Value"))
+
+
+@_op("floor")
+def _floor(t, op, out):
+    v, fv = t.inp(op, "Value"), t.inp(op, "FloorValues")
+    x = t.flt("MULTIPLY", t.flt("FLOOR", t.flt("MULTIPLY", t.comp(v, 0), t.comp(fv, 1))), t.comp(fv, 0))
+    y = t.flt("MULTIPLY", t.flt("FLOOR", t.flt("MULTIPLY", t.comp(v, 1), t.comp(fv, 3))), t.comp(fv, 2))
+    return Val(lambda: t.combine(x, y, 0.0), 0.0)
+
+
+@_op("step")
+def _step(t, op, out):
+    v, s = t.inp(op, "Value"), t.inp(op, "Step")  # step(Step, Value) = Value >= Step
+    ge = [t.flt("SUBTRACT", 1.0, t.flt("LESS_THAN", t.comp(v, i), t.comp(s, i))) for i in range(4)]
+    return Val(lambda: t.combine(*ge[:3]), ge[3])
+
+
+@_op("comparison")
+def _comparison(t, op, out):
+    a, b = t.inp(op, "A"), t.inp(op, "B")
+    gt = [t.flt("GREATER_THAN", t.comp(a, i), t.comp(b, i)) for i in range(4)]
+    return Val(lambda: t.combine(*gt[:3]), gt[3])
+
+
+@_op("dotproduct")
+def _dot(t, op, out):
+    a, b = t.inp(op, "A"), t.inp(op, "B")
+    return t.v_scalar(t.flt("MULTIPLY_ADD", a.w(), b.w(), t.dot3(a.xyz(), b.xyz())))
+
+
+@_op("normalize")
+def _normalize(t, op, out):
+    n = t.inp(op, "Normal")
+    return Val(lambda: t.vec("NORMALIZE", n.xyz()) if not _is_const(n.xyz()) else _norm3(n.xyz()), n.w)
+
+
+def _norm3(v):
+    ln = math.sqrt(sum(c * c for c in v)) or 1.0
+    return tuple(c / ln for c in v)
+
+
+@_op("contrast")
+def _contrast(t, op, out):
+    tex, c = t.inp(op, "TextureIn"), t.comp(t.inp(op, "Contrast"), 0)
+    e = t.flt("ADD", 1.0, t.flt("POWER", t.flt("MULTIPLY", c, 0.06), 3.0))
+    return Val(
+        lambda: t.combine(*(t.flt("POWER", t.comp(tex, i), e) for i in range(3))),
+        lambda: t.flt("POWER", tex.w(), e),
+    )
+
+
+@_op("levels")
+def _levels(t, op, out):
+    tex, c, r = t.inp(op, "TextureIn"), t.inp(op, "Contrast"), t.inp(op, "Range")
+    return t.v_madd(t.v_bin("SUBTRACT", tex, r), t.v_bin("MAXIMUM", c, Val.splat(0.0)), r)
+
+
+@_op("brightnesscontrast")
+def _brightness_contrast(t, op, out):
+    i = t.inp(op, "Input")
+    cf = t.flt("ADD", t.comp(t.inp(op, "Contrast"), 0), 1.0)
+    bf = t.flt("ADD", t.comp(t.inp(op, "Brightness"), 0), 0.5)
+    v = t.v_madd(t.v_bin("SUBTRACT", i, Val.splat(0.5)), t.v_scalar(cf), t.v_scalar(bf))
+    return Val(t.v_clamp01(v).xyz, i.w)
+
+
+@_op("overlay")
+def _overlay(t, op, out):
+    a, b = t.inp(op, "A"), t.inp(op, "B")
+
+    def ch(i):
+        av, bv = t.comp(a, i), t.comp(b, i)
+        mult = t.flt("MULTIPLY", t.flt("MULTIPLY", av, bv), 2.0)
+        screen = t.flt("SUBTRACT", 1.0, t.flt("MULTIPLY", t.flt("MULTIPLY", t.flt("SUBTRACT", 1.0, av), t.flt("SUBTRACT", 1.0, bv)), 2.0))
+        comp = t.flt("LESS_THAN", bv, 0.49999)
+        return t.flt("MULTIPLY_ADD", t.flt("SUBTRACT", mult, screen), comp, screen)
+
+    return Val(lambda: t.combine(ch(0), ch(1), ch(2)), 1.0)
+
+
+@_op("colorvalue", "vector4", "vector4_positive")
+def _colorvalue(t, op, out):
+    name = op.name.lower()
+    if op.op_type == "colorvalue" and t.tint_colors and name in ("color0", "color1", "color2", "color3"):
+        idx = int(name[-1])
+        if idx < len(t.tint_colors):
+            return Val.const(t.tint_colors[idx])
+    return t.inp(op, "Color" if op.op_type == "colorvalue" else "Vector")
+
+
+@_op("vector2", "vector3")
+def _vector(t, op, out):
+    v = t.inp(op, "Vector")
+    if op.op_type == "vector2":
+        return Val(lambda: t.combine(t.comp(v, 0), t.comp(v, 1), 0.0), 0.0)
+    return Val(v.xyz, 0.0)
+
+
+@_op("slider", "slider255")
+def _slider(t, op, out):
+    return t.inp(op, "A", 1)
+
+
+@_op("boolean", "staticboolean")
+def _boolean(t, op, out):
+    return t.inp(op, "Value", 1)
+
+
+@_op("switch", "staticswitch")
+def _switch(t, op, out):
+    sel = t.comp(t.inp(op, "Value"), 0)
+    if _is_const(sel):
+        return t.inp(op, "True" if float(sel) else "False")
+    nz = t.flt("GREATER_THAN", t.flt("ABSOLUTE", sel), 0.0)
+    return t.v_lerp(t.inp(op, "False"), t.inp(op, "True"), t.v_scalar(nz))
+
+
+@_op("texcoord0", "texcoord2", "texcoord3")
+def _texcoord0(t, op, out):
+    return t.uv(0)
+
+
+@_op("texcoord1")
+def _texcoord1(t, op, out):
+    return t.uv(1)
+
+
+@_op("texcoord")
+def _texcoord(t, op, out):
+    u, v = t.comp(t.inp(op, "U"), 0), t.comp(t.inp(op, "V"), 0)
+    return Val(lambda: t.combine(u, v, 0.0), 0.0)
+
+
+def _scrolled(t: GraphTranslator, op: GraphOp, tc: Val) -> Val:
+    """``tc + frac(Time.x * ScrollRate.xy)``; returns ``tc`` itself when the rate is zero."""
+    rate = t.inp(op, "ScrollRate")
+    rate_xy = (t.comp(rate, 0), t.comp(rate, 1))
+    if all(_is_const(r) and float(r) == 0.0 for r in rate_xy):
+        return tc
+    time = t.comp(t.inp(op, "Time"), 0)
+    off = t.vec("FRACTION", t.vec("MULTIPLY", t.splat3(time), t.combine(rate_xy[0], rate_xy[1], 0.0)))
+    return Val(lambda: t.vec("ADD", tc.xyz(), off), 0.0)
+
+
+@_op("texscrollscale")
+def _texscrollscale(t, op, out):
+    tc = t.inp(op, "TexCoord")
+    sc = t.inp(op, "Scale")
+    scale_xy = (t.comp(sc, 0), t.comp(sc, 1))
+    if not (all(_is_const(s) and float(s) == 1.0 for s in scale_xy)):
+        tc = Val(lambda tc=tc: t.vec("MULTIPLY", tc.xyz(), t.combine(scale_xy[0], scale_xy[1], 1.0)), 0.0)
+    return _scrolled(t, op, tc)
+
+
+@_op("scroll", "offsetscroll")
+def _scroll(t, op, out):
+    return _scrolled(t, op, t.inp(op, "TexCoord"))
+
+
+@_op("textureoffset")
+def _textureoffset(t, op, out):
+    tc = t.inp(op, "TexCoord")
+    x, y = t.comp(t.inp(op, "X"), 0), t.comp(t.inp(op, "Y"), 0)
+    if _is_const(x) and _is_const(y) and float(x) == 0.0 and float(y) == 0.0:
+        return tc
+    return Val(lambda: t.vec("ADD", tc.xyz(), t.combine(x, y, 0.0)), 0.0)
+
+
+@_op("texscaleoffset")
+def _texscaleoffset(t, op, out):
+    return Val(t.v_madd(t.inp(op, "TexCoord"), t.inp(op, "Scale"), t.inp(op, "Offset")).xyz, 0.0)
+
+
+@_op("texxfrm")
+def _texxfrm(t, op, out):
+    tc, m = t.inp(op, "TexCoord"), t.inp(op, "Transform")
+    scale = t.combine(t.comp(m, 0), t.comp(m, 1), 0.0)
+    offs = t.combine(t.comp(m, 2), t.comp(m, 3), 0.0)
+    if scale == (1.0, 1.0, 0.0) and offs == ZERO:
+        return tc
+    return Val(lambda: t.vec("MULTIPLY_ADD", tc.xyz(), scale, offs), 0.0)
+
+
+@_op("texrotate")
+def _texrotate(t, op, out):
+    """Rotation about the UV origin by ``Rotation`` turns (static), scaled by ``Scale``."""
+    tc = t.inp(op, "TexCoord")
+    sc = op.value("Scale", 2)
+    ang = op.value("Rotation", 1)[0] * 2.0 * math.pi
+    if ang == 0.0 and sc in ((1.0, 1.0), (0.0, 0.0)):
+        return tc
+    sx, sy = (sc if sc != (0.0, 0.0) else (1.0, 1.0))
+    c, s = math.cos(ang), math.sin(ang)
+    r0, r1 = (c * sx, -s * sx, 0.0), (s * sy, c * sy, 0.0)
+    return Val(lambda: t.combine(t.dot3(tc.xyz(), r0), t.dot3(tc.xyz(), r1), 0.0), 0.0)
+
+
+@_op("time")
+def _time(t, op, out):
+    return t.time()
+
+
+@_op("oscillator")
+def _oscillator(t, op, out):
+    # OscillatorValue is computed on the CPU; the material stores the editor's last value.
+    return Val.splat(op.value("OscillatorValue", 1)[0] if op.has_value("OscillatorValue") else 0.0)
+
+
+@_op("timegradient")
+def _timegradient(t, op, out):
+    return Val.splat(op.value("FadeValue", 1)[0] if op.has_value("FadeValue") else op.value("Maximum", 1)[0] or 1.0)
+
+
+@_op("color0")
+def _color0(t, op, out):
+    return t.color0()
+
+
+@_op("lightbleed")
+def _lightbleed(t, op, out):
+    return t.inp(op, "LightBleed")
+
+
+@_op("specular", "specular_withvalue")
+def _specular(t, op, out):
+    if out == "specexponent":
+        return t.v_scalar(t.comp(t.inp(op, "SpecularExponent", 1), 0))
+    if out == "specvalue":
+        return t.v_scalar(t.comp(t.inp(op, "SpecularValue", 1), 0))
+    return t.inp(op, "SpecularColor")
+
+
+@_op(
+    "texture", "texture_2", "texture_3", "texture_4", "texture_5", "texture_6", "texture_7", "texture_8",
+    "texturewithkill", "texturemiplevel", "texturesamplegradient", "textureobject",
+)
+def _texture(t, op, out):
+    suffix = out[len("result"):] if out.startswith("result") else ""
+    return t.sample(op, t.inp(op, "TexCoord" + suffix, 2))
+
+
+@_op(
+    "texturenormal", "texturenormal_2", "texturenormal_3", "texturenormal_4", "texturenormalmirrored",
+    "texturenormaldxt5nm", "texturenormaldxt5nm_2", "texturenormaldxt5nm_3", "texturenormaldxt5nm_4",
+    "texturenormaldxt5nm_samplegradient", "texturenormalbc5", "texturenormalbc5_samplegradient",
+)
+def _texturenormal(t, op, out):
+    suffix = out[len("result"):] if out.startswith("result") else ""
+    s = t.sample(op, t.inp(op, "TexCoord" + suffix, 2), normal=True)
+    if op.op_type.startswith("texturenormalbc5"):
+        x = t.flt("MULTIPLY_ADD", t.comp(s, 0), 2.0, -1.0)
+        y = t.flt("MULTIPLY_ADD", t.comp(s, 1), 2.0, -1.0)
+        return Val(lambda: t.reconstruct_z(x, y), 1.0)
+    if op.op_type.startswith("texturenormaldxt5nm"):
+        is_nm = t.comp(t.inp(op, "IsDXT5nm", 1), 0)
+        expanded = t.range_expand(s)
+        x = t.flt("MULTIPLY_ADD", s.w(), 2.0, -1.0)  # dxt5nmExpand: xy = rangeExpand2(v.wy)
+        y = t.flt("MULTIPLY_ADD", t.comp(s, 1), 2.0, -1.0)
+        dxt5nm = Val(lambda: t.reconstruct_z(x, y), lambda: t.comp(t.inp(op, "AlphaIfDXT5nm", 1), 0))
+        if _is_const(is_nm):
+            return dxt5nm if float(is_nm) else expanded
+        return t.v_lerp(expanded, dxt5nm, t.v_scalar(is_nm))
+    return t.range_expand(s)
+
+
+@_op("normalcombine_2", "normalcombine_3", "normalcombine_4")
+def _normalcombine(t, op, out):
+    k = int(op.op_type[-1])
+    ns = [t.inp(op, f"Normal{i + 1}") for i in range(k)]
+    a = ns[0].w()
+    sx = t.comp(ns[0], 0)
+    sy = t.comp(ns[0], 1)
+    for n in ns[1:]:
+        sx = t.flt("ADD", sx, t.comp(n, 0))
+        sy = t.flt("ADD", sy, t.comp(n, 1))
+        a = t.flt("ADD", a, n.w())
+    sx = t.flt("MINIMUM", t.flt("MAXIMUM", sx, -1.0), 1.0)
+    sy = t.flt("MINIMUM", t.flt("MAXIMUM", sy, -1.0), 1.0)
+    scale = {2: 0.5, 3: 0.33333, 4: 0.25}[k]
+    return Val(lambda: t.reconstruct_z(sx, sy), lambda: t.flt("MULTIPLY", a, scale))
+
+
+@_op("normaladd")
+def _normaladd(t, op, out):
+    # Detail normal rotated into the base normal's frame; approximated by a whiteout blend.
+    base, det = t.inp(op, "TangentNormal"), t.inp(op, "DetailNormal")
+    x = t.flt("ADD", t.comp(base, 0), t.comp(det, 0))
+    y = t.flt("ADD", t.comp(base, 1), t.comp(det, 1))
+    z = t.flt("MULTIPLY", t.comp(base, 2), t.comp(det, 2))
+    return Val(lambda: t.vec("NORMALIZE", t.combine(x, y, z)) if not all(_is_const(c) for c in (x, y, z)) else _norm3((x, y, z)), det.w)
+
+
+def _tint_weights(t: GraphTranslator, tcm: Val):
+    """(w0, r, g, b): ``w0 = saturate(1 - (r + g + b))``."""
+    r, g, b = t.comp(tcm, 0), t.comp(tcm, 1), t.comp(tcm, 2)
+    w0 = t.flt("SUBTRACT", 1.0, t.flt("ADD", t.flt("ADD", r, g), b), clamp=True)
+    return w0, r, g, b
+
+
+@_op("colortint4b", "colortint4b_ignorealpha", "colortint4", "colortint4_ignorealpha")
+def _colortint4(t, op, out):
+    diffuse, mask, tcm = t.inp(op, "Diffuse"), t.inp(op, "TintMask"), t.inp(op, "TintColorMap")
+    w0, r, g, b = _tint_weights(t, tcm)
+    acc = t.v_bin("MULTIPLY", t.v_scalar(w0), t.inp(op, "Color0"))
+    for wgt, cname in ((r, "Color1"), (g, "Color2"), (b, "Color3")):
+        acc = t.v_madd(t.v_scalar(wgt), t.inp(op, cname), acc)
+    tint = t.v_lerp(Val.splat(1.0), acc, mask)
+    res = t.v_bin("MULTIPLY", diffuse, tint)
+    return Val(res.xyz, 1.0 if op.op_type.endswith("ignorealpha") else diffuse.w)
+
+
+@_op("colortint2b", "colortint2b_ignorealpha")
+def _colortint2(t, op, out):
+    diffuse, mask, tcm = t.inp(op, "Diffuse"), t.inp(op, "TintMask"), t.inp(op, "TintColorMap")
+    tint = t.v_lerp(t.inp(op, "Color0"), t.inp(op, "Color1"), t.v_scalar(t.comp(tcm, 0)))
+    tint = t.v_lerp(Val.splat(1.0), tint, mask)
+    res = t.v_bin("MULTIPLY", diffuse, tint)
+    return Val(res.xyz, 1.0 if op.op_type.endswith("ignorealpha") else diffuse.w)
+
+
+@_op("dualcolor", "dualcolor_ignorealpha")
+def _dualcolor(t, op, out):
+    diffuse, mask = t.inp(op, "Diffuse"), t.inp(op, "TintMask")
+    tint = t.v_lerp(t.inp(op, "Color1"), t.inp(op, "Color0"), t.inp(op, "TintColorMap"))
+    tint = t.v_lerp(tint, Val.splat(1.0), mask)
+    res = t.v_bin("MULTIPLY", diffuse, tint)
+    return Val(res.xyz, 1.0 if op.op_type.endswith("ignorealpha") else diffuse.w)
+
+
+@_op("colortint4hsl_replace", "colortint4hsl", "colortint4hsv")
+def _colortint_hsl(t, op, out):
+    # The HSL adjustment of colour 0 is not translated (Hue/Saturation/Luminance0 = identity).
+    diffuse, mask, tcm = t.inp(op, "Diffuse"), t.inp(op, "TintMask"), t.inp(op, "TintColorMap")
+    base = t.v_bin("MULTIPLY", diffuse, t.inp(op, "Color0"))
+    w0, r, g, b = _tint_weights(t, tcm)
+    acc = t.v_bin("MULTIPLY", t.v_scalar(w0), base)
+    for wgt, cname in ((r, "Color1"), (g, "Color2"), (b, "Color3")):
+        c = t.inp(op, cname)
+        acc = t.v_madd(t.v_scalar(wgt), t.v_lerp(base, c, t.v_scalar(c.w())), acc)
+    res = t.v_lerp(diffuse, acc, mask)
+    return Val(res.xyz, diffuse.w)
+
+
+@_op("maskcombine")
+def _maskcombine(t, op, out):
+    tcm, wgt = t.inp(op, "TintColorMap"), t.inp(op, "Weight")
+    w0, r, g, b = _tint_weights(t, tcm)
+    d = t.flt("MULTIPLY", w0, t.comp(wgt, 3))
+    for i, c in enumerate((r, g, b)):
+        d = t.flt("MULTIPLY_ADD", c, t.comp(wgt, i), d)
+    return t.v_scalar(t.flt("MINIMUM", t.flt("MAXIMUM", d, 0.0), 1.0))
+
+
+@_op("fresnelterm_advanced", "fresnelterm")
+def _fresnel(t, op, out):
+    # pow(max(1 - |N.V|, 1/512), Tightness); N is the geometry normal here.
+    lw = t._new("ShaderNodeLayerWeight", op.name)
+    lw.inputs["Blend"].default_value = 0.5
+    facing = t.flt("MAXIMUM", lw.outputs["Facing"], 1.0 / 512.0)
+    return t.v_scalar(t.flt("POWER", facing, t.comp(t.inp(op, "Tightness", 1), 0)))
+
+
+@_op("heightmapblend")
+def _heightmapblend(t, op, out):
+    hard = t.flt("MULTIPLY_ADD", t.comp(t.inp(op, "Hardness"), 0), 12.0, 1.0)
+    rcp = t.flt("DIVIDE", 1.0, hard)
+    val = t.flt("MULTIPLY_ADD", t.comp(t.inp(op, "Heightmap"), 0), t.flt("SUBTRACT", 1.0, rcp), rcp)
+    val = t.flt("SUBTRACT", val, t.comp(t.inp(op, "BlendAmount"), 0))
+    return t.v_scalar(t.flt("MULTIPLY", val, hard, clamp=True))
+
+
+@_op("texcellscroll")
+def _texcellscroll(t, op, out):
+    """Flip-book: the current frame of an H x V cell sheet (no blend into the next frame)."""
+    tc = t.inp(op, "TexCoord")
+    hf = max(1.0, op.value("HorizFrames", 1)[0] or 1.0)
+    vf = max(1.0, op.value("VertFrames", 1)[0] or 1.0)
+    rate = t.comp(t.inp(op, "ScrollRate"), 0)
+    scroll = t.flt("FRACT", t.flt("MULTIPLY", t.comp(t.inp(op, "Time"), 0), rate))
+    frame = t.flt("FLOOR", t.flt("MULTIPLY", scroll, hf * vf))
+    u = t.flt("MULTIPLY", t.flt("ADD", frame, t.comp(tc, 0)), 1.0 / hf)
+    v = t.flt("MULTIPLY", t.flt("ADD", t.flt("FLOOR", t.flt("MULTIPLY_ADD", frame, 1.0 / hf, 0.1)), t.comp(tc, 1)), 1.0 / vf)
+    return t.sample(op, Val(lambda: t.combine(u, v, 0.0), 0.0))
+
+
+@_op("assembler")
+def _assembler(t, op, out):
+    r, g, b, a = (t.comp(t.inp(op, c), 0) for c in "RGBA")
+    return Val(lambda: t.combine(r, g, b), a)
+
+
+@_op("sphericalcoordsvs")
+def _sphericalcoordsvs(t, op, out):
+    """Matcap coordinates: view-space geometry normal ``xy * (0.5, -0.5) + (0.5, -0.5)``."""
+    geo = t._new("ShaderNodeNewGeometry")
+    vt = t._new("ShaderNodeVectorTransform", op.name)
+    vt.vector_type = "NORMAL"
+    vt.convert_from = "WORLD"
+    vt.convert_to = "CAMERA"
+    t._link(geo.outputs["Normal"], vt.inputs["Vector"])
+    tc = t.vec("MULTIPLY_ADD", vt.outputs["Vector"], (0.5, -0.5, 0.0), (0.5, -0.5, 0.0))
+    return Val(tc, 0.0)
+
+
+# Screen-space / depth / camera ops have no Blender equivalent: neutral values.
+@_op("depthfadeweight", "depthfade", "alphaplanefade", "waterdepthfade", "refractandfade")
+def _depthfade(t, op, out):
+    return Val.splat(1.0)
+
+
+@_op("cameradist")
+def _cameradist(t, op, out):
+    return Val.splat(0.0)
+
+
+# ---------------------------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------------------------
+
+
+def _layout(nodes, out_node) -> None:
+    """Place nodes in columns by their distance from the output node."""
+    depth: Dict[str, int] = {out_node.name: 0}
+    stack = [out_node]
+    while stack:
+        n = stack.pop()
+        d = depth[n.name]
+        for sock in n.inputs:
+            for link in sock.links:
+                src = link.from_node
+                if depth.get(src.name, -1) < d + 1:
+                    depth[src.name] = d + 1
+                    stack.append(src)
+    rows: Dict[int, int] = {}
+    for n in nodes:
+        d = depth.get(n.name, max(depth.values(), default=0) + 1)
+        r = rows.get(d, 0)
+        rows[d] = r + 1
+        n.location = (300 - 260 * d, 300 - 190 * r)
+
+
+def build_graph_material(
+    mat,
+    graph: MaterialGraph,
+    *,
+    load_image: Callable[[str], object],
+    tint_colors: Optional[Sequence[Tuple[float, float, float, float]]] = None,
+    fps: float = 30.0,
+) -> List[str]:
+    """Fill ``mat`` (a fresh node material) from ``graph``. Returns op types that were approximated."""
+    nt = mat.node_tree
+    nodes = nt.nodes
+    nodes.clear()
+    out_node = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
+    bsdf.inputs["Roughness"].default_value = 0.67  # default exponent 0.0625 (power 8)
+
+    tr = GraphTranslator(mat, graph, load_image=load_image, tint_colors=tint_colors, fps=fps)
+    tr.build_output(bsdf, out_node)
+
+    # Drop nodes that ended up unused (e.g. a cached separate whose consumer was folded away).
+    used = {out_node.name}
+    stack = [out_node]
+    while stack:
+        n = stack.pop()
+        for sock in n.inputs:
+            for link in sock.links:
+                if link.from_node.name not in used:
+                    used.add(link.from_node.name)
+                    stack.append(link.from_node)
+    for n in list(nodes):
+        if n.name not in used:
+            nodes.remove(n)
+    _layout(nodes, out_node)
+
+    mat["sto_template"] = graph.template
+    mat["sto_graph_flags"] = graph.graph_flags
+    mat["sto_gfx_flags"] = graph.gfx_flags
+    unsupported = sorted(tr.unsupported)
+    if unsupported:
+        mat["sto_approximated_ops"] = ", ".join(unsupported)
+    return unsupported

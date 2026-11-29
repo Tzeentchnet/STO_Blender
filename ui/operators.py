@@ -256,6 +256,7 @@ class STO_OT_import_mset_vfs(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
+        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -312,6 +313,7 @@ class STO_OT_import_retail_ship(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
+        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -362,6 +364,7 @@ class STO_OT_import_ship_kit(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
+        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -437,6 +440,7 @@ class STO_OT_import_character(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
+        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -502,6 +506,7 @@ class STO_OT_import_prop(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
+        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -575,6 +580,7 @@ class STO_OT_import_zone(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
+        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
         layers = None if props.zone_layers == "ALL" else [zone.layers[0]]

@@ -1,9 +1,98 @@
 # Materials & Textures
 
-**Resolver:** [`core/materials.py`](../../core/materials.py) (`StoMaterialResolver`)
-**Blender builder:** [`blender_io/material_builder.py`](../../blender_io/material_builder.py)
+**Shader graphs (default):** [`core/material_db.py`](../../core/material_db.py) (`MaterialDatabase`), schema [`core/material_schema.py`](../../core/material_schema.py), Blender side [`blender_io/shader_graph_builder.py`](../../blender_io/shader_graph_builder.py)
+**Channel fallback:** [`core/materials.py`](../../core/materials.py) (`StoMaterialResolver`), [`blender_io/material_builder.py`](../../blender_io/material_builder.py)
 
-STO has no single material file format. A material is assembled from the **material name** in the `.mset`, the **costume records** in the `.Bin` databases, and **texture naming conventions**. This page describes how the resolver combines them into a `MaterialTextureSet`, and how that becomes a Blender Principled BSDF node tree.
+STO materials are instances of **shader templates**: graphs of shader operations that the game compiles to HLSL. `Materials.Bin` stores both the templates and every material's values, and the client ships the source of every operation. The importer rebuilds each material from that data (**Game Shader Graphs**, on by default in the import options). Only when a material has no decodable graph, or the option is off, does it fall back to the approach in [Channel fallback](#channel-fallback): texture channels guessed from names, wired into a Principled BSDF.
+
+## Shader templates and material values
+
+`Materials.Bin` (see [`.Bin` databases](bin-databases.md#materialsbin)) holds:
+
+* **607 shader templates**: the leading inline list of plain-binary `ShaderTemplate` structs. A template's `ShaderGraph` lists its operations (`Name`, `OperationType`, input edges `InputName ← SourceName.SourceOutputName` with a swizzle, `FixedInput` values), plus `Flags` and `Reflection`.
+* **19,871 materials**: bit-packed `MaterialData` structs with `Template`, `OperationValue` (per op name: `InputName` → `FValue[]` floats or `SValue[]` texture names), `GfxFlags`, and `Fallback` templates for low settings (not used). 19,869 decode to their exact bit length. 19,865 resolve to a template; 4 name templates that are not shipped.
+
+Both layouts come from the client's ParseTables, extracted with [`tools/gen_world_schema.py`](../../tools/gen_world_schema.py) (`materials` set). An unwritten element of a sparse float array is 0.
+
+**Operations** are defined in `shaders/operations/<type>.op` and implemented in `shaders/d3d/ops/<type>.phl`, both plain text in the archives. A definition lists inputs (`Float n`, `Type`, `Default { Type …, Floats …, Strings … }`) and outputs. Materials use 125 op types, and all of them have a definition. An op input's value comes from, in order: an edge from another op, the **material's value**, the template's **fixed input**, the **`.op` default**. The engine supplies the `TexCoord0` / `TexCoord1` (UV maps), `Time` (seconds) and `Color0` defaults.
+
+**Costume textures** swap names inside a graph. `Costumetexture.Bin` (`PCTextureDef`, 4,975 records) gives `OrigTexture → NewTexture` plus `ExtraTexture` pairs, for example `Default_Basediffuse_01_D → M_Head_Basic_Asian_02_D`. A **costume material** (`Costumematerial.Bin`, `PCMaterialDef`, 6,403 records) names the Materials.Bin material it draws (`Material`) and its default CTEXs (`DefaultPattern`, `DefaultDetail`, `DefaultSpecular`, `DefaultDiffuse`, `DefaultMovable`). When a CMAT and a Materials.Bin record share a name, the CMAT wins: CMAT `Ship_Fed_Gc_Type1a` draws material `Ship_Fed_Gc_Type1a_Nx`. CTEXs chosen by the costume are applied before the CMAT defaults.
+
+### Flags
+
+The flag names are StaticDefine names read from the client:
+
+| `ShaderGraph.Flags` | Value | | `MaterialData.GfxFlags` | Value |
+|---|---|---|---|---|
+| `HANDLES_COLOR_TINT` | 0x1 | | `DoubleSided` | 0x1 |
+| `NoAlphaCutout` | 0x2 | | `NoTint` | 0x20 |
+| `SpecularIgnoresAlpha` | 0x4 | | `Decal` | 0x200 |
+| `HAS_TANGENT_BASIS` | 0x40 | | `Transparent` | 0x4000 |
+| `AllowAlphaRef` | 0x100 | | `Additive` | 0x8000 |
+| `AllowRefMIPBias` | 0x400 | | `Subtractive` | 0xC000 |
+| `AlphaToCoverage` | 0x800 | | `BlendAdd` | 0x10000 |
+| `Hair` | 0x1000 | | `Unlit` | 0x8000000 |
+
+`ShaderGraph.Reflection`: 0 none, 1 simple, 2 cubemap, 3 cubemap array.
+
+### The Output op and the lighting model
+
+From `output.phl`, `output_inc.hlsl` and `lightingmodels/standard.lightingmodel`:
+
+```
+albedo           = LitColor
+alpha            = step(AlphaRef, Alpha.w)    unless NoAlphaCutout, or OPAQUE (Alpha unconnected)
+spec_color       = SpecularValue * SpecularColor
+spec_power       = clamp(SpecularExponent * 128, 0.25, 128)                 Blinn-Phong
+refl_weight      = saturate(ReflectionWeight * (1 - saturate(ReflectionAddPercent)))
+refl_add_weight  = saturate(ReflectionWeight * saturate(ReflectionAddPercent))
+albedo           = lerp(albedo, albedo * env, refl_weight)      (applied to ambient with USE_OLD_REFLECTION)
+out = albedo * diffuse_light + spec_color * spec_light + refl_add_weight * env + ambient + UnlitColor
+```
+
+Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `IsDXT5nm = 1` is `dxt5nmExpand`: `xy = rangeExpand(texel.wy)`, `z = sqrt(saturate(1 − x² − y²))`, with alpha `AlphaIfDXT5nm`. The material says which form a map uses, so no guessing from names or channels is needed. Normals are applied in tangent space (`fromTangentSpace(tangent, binormal, normal, n)`).
+
+`Color0` is the vertex colour (the engine's colour 0). Templates use it for vertex lighting, reflection masks and texture blends. Ship hulls carry mostly black vertex colours with baked glow near the nacelles.
+
+### In Blender
+
+`build_graph_material` walks the graph back from the `Output` op and turns each op into the nodes its `.phl` describes. Values are float4, held as a vector part and a scalar `w` part. They are built lazily and constant-folded, so a typical material has 40 to 110 nodes. The graph maths runs on raw texels, so every texture loads as **Non-Color** and **raw**: DXT5nm maps keep X in alpha, and Z is rebuilt in nodes. UV maths runs in game space, which is `(u, 1 − v)` of Blender's UV, and flips back at each texture sample.
+
+| Output | Principled BSDF |
+|---|---|
+| `LitColor` | Base Color, through Gamma 2.2 |
+| `UnlitColor` | Emission Color (Gamma 2.2), strength 1 |
+| `Alpha` | Alpha. `step(AlphaRef)` cut-out (dithered); soft for `Transparent` / `Additive` / `Decal` materials (decals dithered, the others blended). Unconnected, or a constant ≥ `AlphaRef`: opaque |
+| `SpecularValue × SpecularColor` | Specular IOR Level = value × brightest channel (1 = F0 0.08). Specular Tint = colour / brightest channel |
+| `SpecularExponent` | Roughness = `(2 / (power + 2))^¼`, at least 0.3 |
+| `refl_weight` | Metallic (reflection tinted by the albedo) |
+| `refl_add_weight` | Coat at weight 1. Coat IOR = `(1 + √w) / (1 − √w)`, so its F0 equals the weight. Coat Roughness = `ReflectionMIPBias × 0.08` |
+| `Normal` | Normal Map (tangent space, `UVMap`), green channel as stored |
+| `Additive` / `Unlit` materials | Emission only (additive adds a Transparent BSDF) |
+
+Engine inputs:
+
+* `Time` is a Value node driven by `frame / fps`, so `TexScrollScale`, `Scroll` and `TexCellScroll` materials animate.
+* `Color0` is a `Color` attribute node, or costume colour 0 when the costume supplies colours. Meshes without a colour stream are imported with a white `Color` attribute, because the engine's `Color0` is white then: ship window pods (`Federation_Ship_01`, `LitColor = Diffuse × Color0`) would otherwise render black.
+* Costume colours 1–3 replace the `ColorValue` ops named `Color1` … `Color3`. They are 8-bit and used unconverted, because the graph runs in gamma space.
+* Skin templates get the skin colour as `Color0` and keep their own `Color1` – `Color3`.
+
+Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when ops were approximated, `sto_approximated_ops` as custom properties.
+
+**Approximations.** Screen-space and scene-dependent ops have no node equivalent:
+
+* `DepthFade*` gives 1 and `CameraDist` gives 0.
+* `FresnelTerm_Advanced` uses the geometry normal; `Sphericalcoordsvs` uses the camera-space normal.
+* Refraction, screen colour, deferred decals, atmospheric scattering, parallax and function calls pass their main input through. Water relies on refraction and screen colour, so it renders dark.
+* `Oscillator` uses the value the material stored (`OscillatorValue`); the CPU-side formula is not known. `TimeGradient` uses its `FadeValue`.
+* `TexRotate` is static (the rotation rate is ignored), the HSL adjustment of `ColorTint4HSL_*` is skipped, and `TexCellScroll` shows frames without the cross-fade.
+* Environment reflections use Blender's world, not the material's `ReflectionTexture` (`0_from_sky_file` for most materials).
+
+All 611 templates in use build headless in Blender 5.2 without errors (one material per template).
+
+## Channel fallback
+
+Used when a material has no decodable shader graph, or when **Game Shader Graphs** is off. The sections below describe it.
 
 ## Texture channel suffixes
 
@@ -97,4 +186,4 @@ Costume colors are 8-bit sRGB and are converted to linear before use.
 
 ## Not implemented
 
-Shader fidelity (scrolling, reflection cubemaps, detail normals, the Cryptic specular model), the many heuristic name lists and other material work are covered in the [Roadmap](../ROADMAP.md#materials).
+The channel fallback does not animate scrolling or use detail normals, and its constants were tuned by eye. The shader-graph path above covers those. Remaining material work is in the [Roadmap](../ROADMAP.md#materials).

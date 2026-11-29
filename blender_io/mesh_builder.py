@@ -132,6 +132,11 @@ def build_blender_mesh(
         col_attr = mesh.color_attributes.new(name="Color", type="BYTE_COLOR", domain="CORNER")
         col_loops = np.ascontiguousarray(lod.colors[tris_flat], dtype=np.float32).ravel()
         col_attr.data.foreach_set("color", col_loops)
+    elif vert_count:
+        # Without a colour stream the engine's Color0 is white (shader-graph materials read it,
+        # e.g. Federation_Ship_01 window pods: LitColor = Diffuse * Color0). Blender would read black.
+        col_attr = mesh.color_attributes.new(name="Color", type="BYTE_COLOR", domain="POINT")
+        col_attr.data.foreach_set("color", np.ones(vert_count * 4, dtype=np.float32))
 
     mesh.update(calc_edges=True)
 

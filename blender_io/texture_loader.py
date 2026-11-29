@@ -14,7 +14,7 @@ Two paths:
 from __future__ import annotations
 
 import re
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 
 import numpy as np
 
@@ -26,13 +26,14 @@ _STO_IMAGE_VERSION = 4
 _UNSAFE_FILE_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
-def _find_cached(bpy, cache_key: str, colorspace: str, use_alpha: bool):
+def _find_cached(bpy, cache_key: str, colorspace: str, use_alpha: bool, raw: bool = False):
     for existing in bpy.data.images:
         if (
             existing.get("sto_source_path") == cache_key
             and existing.get("sto_image_version") == _STO_IMAGE_VERSION
             and existing.get("sto_colorspace", colorspace) == colorspace
             and existing.get("sto_use_alpha", use_alpha) == use_alpha
+            and bool(existing.get("sto_raw", False)) == raw
             and existing.get("sto_has_gloss_alpha") is not None
             and existing.get("sto_has_lumi_g") is not None
             and existing.get("sto_has_alpha_b") is not None
@@ -102,6 +103,7 @@ def _generated_image(bpy, tex: DecodedTexture, colorspace: str, use_alpha: bool,
 
 def _tag_image(img, tex: DecodedTexture, cache_key: str, colorspace: str, use_alpha: bool) -> None:
     img["sto_source_path"] = cache_key
+    img["sto_raw"] = not tex.reconstruct_normals
     img["sto_image_version"] = _STO_IMAGE_VERSION
     img["sto_format"] = tex.format_name
     img["sto_colorspace"] = colorspace
@@ -139,7 +141,7 @@ def create_blender_image(
 
     cache_key = tex.source_path or tex.name
     if reuse_existing and cache_key:
-        existing = _find_cached(bpy, cache_key, colorspace, use_alpha)
+        existing = _find_cached(bpy, cache_key, colorspace, use_alpha, not tex.reconstruct_normals)
         if existing is not None:
             return existing
 
@@ -166,16 +168,28 @@ def load_vfs_texture(
     use_alpha: bool = False,
     pack_into_blend: bool = True,
     crunch_exe: Optional[str] = None,
-    session_cache: Optional[Dict[Tuple[str, str, bool], object]] = None,
+    session_cache: Optional[Dict[tuple, object]] = None,
+    raw: bool = False,
 ):
-    """Read, decode, and load a .wtex/.htex texture directly from StoVfs into Blender."""
-    key = (vfs_path.lower(), colorspace, use_alpha)
+    """Read, decode, and load a .wtex/.htex texture directly from StoVfs into Blender.
+
+    ``raw`` keeps the texels exactly as stored: two-channel normal maps keep X in alpha (DXT5nm)
+    instead of getting Z rebuilt. Shader-graph materials decode normals in nodes, as the game does.
+    """
+    key = (vfs_path.lower(), colorspace, use_alpha) + (("raw",) if raw else ())
     if session_cache is not None and key in session_cache:
         return session_cache[key]
 
-    raw = vfs.read_bytes(vfs_path)
+    data = vfs.read_bytes(vfs_path)
     stem = vfs_path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
-    tex = decode_texture_bytes(raw, name=stem, source_path=vfs_path, crunch_exe=crunch_exe, decode_pixels=False)
+    tex = decode_texture_bytes(
+        data,
+        name=stem,
+        source_path=vfs_path,
+        crunch_exe=crunch_exe,
+        decode_pixels=False,
+        reconstruct_normals=not raw,
+    )
     img = create_blender_image(
         tex,
         colorspace=colorspace,

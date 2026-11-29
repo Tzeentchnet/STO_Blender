@@ -173,7 +173,7 @@ Recovered from `bitstream.c` / `structpack.c` in the client:
 
 * **Bits** are read LSB-first.
 * **`packed(minbits)`** (`bsReadBitsPack`). Read `n = minbits` bits. If the value equals `2ⁿ−1`, add it to an accumulator, set `n = min(2n, 32)` and read again. The result is the accumulator plus the final value.
-* **Block:** `[u32 crc if WRITE_CRCS] [L: 28 bits for method 2] struct… ; at (start + L): packed(1) n, n string refs`. String refs are the first `packed(15)` value, then for each further one, `1` (previous + 1) or `0, sign, 2-bit width code (4/9/14/32), magnitude`. The per-record PSS in `Materials.Bin` and similar uses the same layout with a 16- or 24-bit `L`. That is what [`cryptic_bin.py`](../../core/cryptic_bin.py) calls the record header and string list.
+* **Block:** `[u32 crc if WRITE_CRCS] [L: 28 bits for method 2] struct… ; at (start + L): packed(1) n, n string refs`. String refs are the first `packed(15)` value, then for each further one, `1` (previous + 1) or `0, sign, 2-bit width code (4/9/14/32), magnitude`. The per-record PSS in `Materials.Bin` and similar uses the same layout with a 16-, 24- or 28-bit `L` (stream version 0, 1, 2). That is what [`cryptic_bin.py`](../../core/cryptic_bin.py) calls the record header and string list.
 * **Struct:** `1 bit any-fields`. Then repeat: `column += packed(2) + 1`, then the value, then `1 bit more`. Column indices count every table entry, including the header and `{`. Omitted columns keep their defaults.
 * **Arrays:** EARRAY reads `count = packed(precision or 1)`. Both array kinds then store sparse elements: repeat `1 bit more, index += packed(1) + 1, value`.
 * **Values:**
