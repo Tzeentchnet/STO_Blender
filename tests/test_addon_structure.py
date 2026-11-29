@@ -289,7 +289,7 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
     monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
     monkeypatch.setitem(sys.modules, "imbuf", fake_imbuf)
 
-    from STO_Blender.blender_io.material_builder import build_blender_material
+    from STO_Blender.blender_io.material_builder import _STO_MATERIAL_VERSION, build_blender_material
     from STO_Blender.blender_io.mesh_builder import build_blender_mesh
     from STO_Blender.blender_io.texture_loader import create_blender_image
     from STO_Blender.core.materials import MaterialTextureSet
@@ -404,7 +404,7 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
         ("ship_mat_bau_baud1_type1_s.htex", "Non-Color", False): img_s,
     }
     mat_bau = build_blender_material("Ship_Mat_Bau_Baud1_Type1", tset_bau, _FakeVfs(), tex_cache=bau_cache)
-    assert mat_bau.get("sto_material_version") == 8
+    assert mat_bau.get("sto_material_version") == _STO_MATERIAL_VERSION
     bsdf_bau = next(n for n in mat_bau.node_tree.nodes if n.type == "ShaderNodeBsdfPrincipled")
     linked_dsts = {dst for _src, dst in mat_bau.node_tree.links}
     assert bsdf_bau.inputs["Base Color"] in linked_dsts
