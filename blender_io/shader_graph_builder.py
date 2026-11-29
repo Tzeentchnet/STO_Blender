@@ -101,6 +101,85 @@ class Val:
 
 ZERO = (0.0, 0.0, 0.0)
 
+# TimeGradient ops follow the game's time of day, held in this scene custom property (hours, 0..24).
+TIME_OF_DAY_PROP = "sto_time_of_day"
+DEFAULT_TIME_OF_DAY = 0.0  # midnight: night-time glows (the common 18:00 -> 05:00 gradient) are on
+
+
+def ensure_time_of_day_property(scene) -> None:
+    if TIME_OF_DAY_PROP in scene:
+        return
+    scene[TIME_OF_DAY_PROP] = DEFAULT_TIME_OF_DAY
+    try:
+        scene.id_properties_ui(TIME_OF_DAY_PROP).update(
+            min=0.0, max=24.0, soft_min=0.0, soft_max=24.0,
+            description="STO time of day in hours, for materials with TimeGradient ops (night-time glows)",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _time_gradient_params(start, start_fade, end, end_fade):
+    # The client adds a day to a fade end that comes before its start (``gfxmaterials.cpp``).
+    sf = start_fade + 24.0 if start_fade < start else start_fade
+    ef = end_fade + 24.0 if end_fade < end else end_fade
+    return sf, ef
+
+
+def evaluate_time_gradient(tod, start, start_fade, end, end_fade, minimum, maximum) -> float:
+    """``FadeValue`` of a TimeGradient op at ``tod`` hours (``setupDynamicConstants``)."""
+    sf, ef = _time_gradient_params(start, start_fade, end, end_fade)
+    t, t24 = tod, tod + 24.0
+    if start < t < sf:
+        g = (t - start) / (sf - start)
+    elif t24 < sf:
+        g = (t24 - start) / (sf - start)
+    elif end < t < ef:
+        g = 1.0 - (t - end) / (ef - end)
+    elif t24 < ef:
+        g = 1.0 - (t24 - end) / (ef - end)
+    elif start < end:
+        g = 1.0 if start <= t <= end else 0.0
+    else:
+        g = 1.0 if (t < end or t > start) else 0.0
+    return minimum + (maximum - minimum) * g
+
+
+def time_gradient_expression(start, start_fade, end, end_fade, minimum, maximum) -> str:
+    """:func:`evaluate_time_gradient` as a Blender simple driver expression of ``t`` (0..24 hours).
+
+    A driver expression holds at most 255 characters, so branches that cannot occur for ``t`` in
+    0..24 are left out, ramps are written as ``a*t+b`` and numbers keep 6 significant digits. Blender's
+    simple-expression evaluator also rejects ``and`` / ``or`` in a long conditional chain, so
+    conditions are products (and) and sums (or) of comparisons.
+    """
+    if minimum == maximum:
+        return f"{float(minimum):.6g}"
+    sf, ef = _time_gradient_params(start, start_fade, end, end_fade)
+    f = lambda v: f"{float(v):.6g}"  # noqa: E731
+
+    def ramp(lo, hi, offset, falling):
+        a = 1.0 / (hi - lo)
+        b = (offset - lo) * a
+        if falling:
+            a, b = -a, 1.0 - b
+        return f"{f(a)}*t+{f(b)}".replace("+-", "-")
+
+    branches = []
+    if start < 24.0 and start < sf:  # start < t < sf
+        cond = f"t>{f(start)}" if sf > 24.0 else f"(t>{f(start)})*(t<{f(sf)})"
+        branches.append((cond, ramp(start, sf, 0.0, False)))
+    if sf > 24.0:  # t + 24 < sf
+        branches.append((f"t<{f(sf - 24.0)}", ramp(start, sf, 24.0, False)))
+    if end < 24.0 and end < ef:  # end < t < ef
+        cond = f"t>{f(end)}" if ef > 24.0 else f"(t>{f(end)})*(t<{f(ef)})"
+        branches.append((cond, ramp(end, ef, 0.0, True)))
+    if ef > 24.0:  # t + 24 < ef
+        branches.append((f"t<{f(ef - 24.0)}", ramp(end, ef, 24.0, True)))
+    inner = f"(t>={f(start)})*(t<={f(end)})" if start < end else f"((t<{f(end)})+(t>{f(start)})>0.5)"
+    g = "".join(f"{v} if {c} else " for c, v in branches) + inner
+    return f"{f(minimum)}+{f(maximum - minimum)}*({g})".replace("+-", "-")
+
 
 class GraphTranslator:
     """Translate one :class:`MaterialGraph` into the nodes of a Blender material."""
@@ -303,6 +382,31 @@ class GraphTranslator:
                 sock.default_value = 0.0
             self._time = self.v_scalar(sock)
         return self._time
+
+    def time_gradient(self, start, start_fade, end, end_fade, minimum, maximum):
+        """A Value node driven by the scene's time of day (``TIME_OF_DAY_PROP``, hours)."""
+        expr = time_gradient_expression(start, start_fade, end, end_fade, minimum, maximum)
+        node = self._new("ShaderNodeValue", "Time Gradient")
+        sock = node.outputs[0]
+        sock.default_value = evaluate_time_gradient(DEFAULT_TIME_OF_DAY, start, start_fade, end, end_fade, minimum, maximum)
+        try:
+            import bpy
+
+            scene = bpy.context.scene
+            ensure_time_of_day_property(scene)
+            fcurve = sock.driver_add("default_value")
+            drv = fcurve.driver
+            drv.type = "SCRIPTED"
+            var = drv.variables.new()
+            var.name = "t"
+            var.type = "SINGLE_PROP"
+            var.targets[0].id_type = "SCENE"
+            var.targets[0].id = scene
+            var.targets[0].data_path = f'["{TIME_OF_DAY_PROP}"]'
+            drv.expression = expr
+        except Exception:  # noqa: BLE001 - no scene / drivers: keep the default time of day
+            pass
+        return sock
 
     def color0(self) -> Val:
         """``Color0`` (``getColor0`` in ``vs_inc.hlsl``): the object colour times the vertex colour.
@@ -824,15 +928,24 @@ def _texxfrm(t, op, out):
 
 @_op("texrotate")
 def _texrotate(t, op, out):
-    """Rotation about the UV origin by ``Rotation`` turns (static), scaled by ``Scale``."""
+    """Rotation about the UV origin, scaled by ``Scale``.
+
+    The client (``gfxmaterialsopt.cpp``) computes ``RotationMatrix = (c·sx, −s·sx, s·sy, c·sy)`` of
+    the angle ``RotationRate · time`` when the rate is non-zero, else of ``Rotation · 2π``.
+    """
     tc = t.inp(op, "TexCoord")
     sc = op.value("Scale", 2)
-    ang = op.value("Rotation", 1)[0] * 2.0 * math.pi
-    if ang == 0.0 and sc in ((1.0, 1.0), (0.0, 0.0)):
-        return tc
     sx, sy = (sc if sc != (0.0, 0.0) else (1.0, 1.0))
-    c, s = math.cos(ang), math.sin(ang)
-    r0, r1 = (c * sx, -s * sx, 0.0), (s * sy, c * sy, 0.0)
+    rate = op.value("RotationRate", 1)[0]
+    if abs(rate) > 1e-4:
+        ang = t.flt("MULTIPLY", t.comp(t.time(), 0), rate)
+    else:
+        ang = op.value("Rotation", 1)[0] * 2.0 * math.pi
+        if ang == 0.0 and (sx, sy) == (1.0, 1.0):
+            return tc
+    c, s = t.flt("COSINE", ang), t.flt("SINE", ang)
+    r0 = t.combine(t.flt("MULTIPLY", c, sx), t.flt("MULTIPLY", s, -sx), 0.0)
+    r1 = t.combine(t.flt("MULTIPLY", s, sy), t.flt("MULTIPLY", c, sy), 0.0)
     return Val(lambda: t.combine(t.dot3(tc.xyz(), r0), t.dot3(tc.xyz(), r1), 0.0), 0.0)
 
 
@@ -843,13 +956,23 @@ def _time(t, op, out):
 
 @_op("oscillator")
 def _oscillator(t, op, out):
-    # OscillatorValue is computed on the CPU; the material stores the editor's last value.
-    return Val.splat(op.value("OscillatorValue", 1)[0] if op.has_value("OscillatorValue") else 0.0)
+    """``Amplitude · sin(time · Frequency + Phase)``, as the client computes ``OscillatorValue``."""
+    freq = op.value("Frequency", 1)[0]
+    phase = op.value("Phase", 1)[0]
+    amp = op.value("Amplitude", 1)[0]
+    if amp == 0.0:
+        return Val.splat(0.0)
+    arg = t.flt("MULTIPLY_ADD", t.comp(t.time(), 0), freq, phase) if freq else phase
+    return t.v_scalar(t.flt("MULTIPLY", t.flt("SINE", arg), amp))
 
 
 @_op("timegradient")
 def _timegradient(t, op, out):
-    return Val.splat(op.value("FadeValue", 1)[0] if op.has_value("FadeValue") else op.value("Maximum", 1)[0] or 1.0)
+    """``Minimum + (Maximum − Minimum) · g(time of day)``, as the client computes ``FadeValue``."""
+    vals = [op.value(k, 1)[0] for k in ("Start", "StartFade", "End", "EndFade", "Minimum", "Maximum")]
+    if vals[4] == vals[5]:
+        return Val.splat(vals[4])
+    return t.v_scalar(t.time_gradient(*vals))
 
 
 @_op("color0")

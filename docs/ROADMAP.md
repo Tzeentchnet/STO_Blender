@@ -62,7 +62,8 @@ Each item links to the code it concerns. The format pages under [`formats/`](for
 | 🟢 | Tune or replace the hand-picked constants | Replaced on the shader-graph path, where the values come from the material. They remain in the channel fallback: roughness ranges (0.22 … 0.88), diffuse lift factors (×2.2 / ×2.6 / ×3.0), emission strengths and translucency ranges. |
 | 🟢 | Tessellation height maps | `Tesselation_Heightmap` (an `Output` input) is ignored. It could drive displacement. |
 | 🟡 | Screen-space and scene ops | Refraction, screen colour, depth fade, camera distance, deferred decals, atmospheric scattering and parallax have no node equivalent and are approximated (each material lists them in `sto_approximated_ops`). Water renders dark as a result. Blender's Refraction BSDF / transmission could stand in for `Refract` / `WaterRefract`. |
-| 🟢 | CPU-side op values | `Oscillator` (blinking lights) uses the material's stored `OscillatorValue`, `TexRotate` ignores `RotationRate`, `TimeGradient` uses `FadeValue`. The engine's formulas would let these animate. The `ColorTint4HSL_*` HSL adjustment is not translated. |
+| ✅ | ~~CPU-side op values~~ | Done: `Oscillator` (blinking lights), `TexRotate` with a `RotationRate` and `TimeGradient` use the client's own formulas (`setupDynamicConstants` in `gfxmaterialsopt.cpp`). `TimeGradient` follows the scene property `sto_time_of_day`. See [Materials](formats/materials.md#in-blender). |
+| 🟢 | `ColorTint4HSL_*` HSL adjustment | The hue / saturation / luminance shift of colour 0 is not translated (372 materials, mostly avatar accessories). |
 | 🟢 | Fewer heuristic name lists | Shader-graph materials take transparency, cut-out, decal and unlit behaviour from `GfxFlags` / graph `Flags`, and need no ignored-texture list. Model→material resolution (placeholder names, CGEO defaults) and the channel fallback still use the hard-coded lists. |
 
 ## `.Bin` Databases

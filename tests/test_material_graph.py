@@ -73,6 +73,37 @@ def test_graph_op_value_precedence():
     assert op.texture("normalmap") == "Rock_N"
 
 
+def test_time_gradient_matches_client_logic():
+    from STO_Blender.blender_io.shader_graph_builder import evaluate_time_gradient as ev
+
+    night = (18.0, 19.0, 5.0, 6.0, 0.0, 1.0)  # the common gradient: on from 18-19 h to 5-6 h
+    assert ev(0.0, *night) == 1.0 and ev(12.0, *night) == 0.0
+    assert ev(18.5, *night) == 0.5 and ev(5.25, *night) == 0.75
+    day = (6.0, 7.0, 17.0, 18.0, 2.0, 4.0)
+    assert ev(12.0, *day) == 4.0 and ev(0.0, *day) == 2.0 and ev(6.5, *day) == 3.0
+    wrap = (23.0, 1.0, 4.0, 6.0, 0.0, 1.0)  # StartFade before Start wraps past midnight
+    assert ev(0.0, *wrap) == 0.5 and ev(23.5, *wrap) == 0.25
+
+
+def test_time_gradient_driver_expression():
+    from STO_Blender.blender_io.shader_graph_builder import evaluate_time_gradient as ev
+    from STO_Blender.blender_io.shader_graph_builder import time_gradient_expression as ex
+
+    for params in [
+        (18.0, 19.0, 5.0, 6.0, 0.0, 1.0),
+        (6.0, 7.0, 17.0, 18.0, 2.0, 4.0),
+        (23.0, 1.0, 4.0, 6.0, 0.0, 1.0),
+        (19.7015, 19.3433, 8.0597, 11.8209, 3.92537, 0.47761),
+        (0.0, 0.0, 24.0, 24.0, 0.0, 1.0),
+        (0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+    ]:
+        expr = ex(*params)
+        assert len(expr) <= 255 and " and " not in expr and " or " not in expr
+        for i in range(0, 193):
+            tod = i / 8.0
+            assert abs(float(eval(expr, {"t": tod})) - ev(tod, *params)) < 1e-3, (params, tod)
+
+
 def test_material_graph_alpha_modes():
     g = MaterialGraph(material="m", template="t", ops={}, output="")
     assert g.alpha_cutout and not g.alpha_blended

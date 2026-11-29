@@ -73,6 +73,10 @@ Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `
 Engine inputs:
 
 * `Time` is a Value node driven by `frame / fps`, so `TexScrollScale`, `Scroll` and `TexCellScroll` materials animate.
+* `Oscillator`, `TexRotate` and `TimeGradient` inputs (`OscillatorValue`, `RotationMatrix`, `FadeValue`) are computed by the client on the CPU each frame (`setupDynamicConstants` in `gfxmaterialsopt.cpp`). The importer rebuilds them from the op's own inputs:
+  * `Oscillator` = `Amplitude × sin(Time × Frequency + Phase)`. Many lights store `Amplitude 0`, which makes them steady.
+  * `TexRotate`: angle = `RotationRate × Time` when the rate is not 0, else `Rotation × 2π`. `RotationMatrix = (cos·sx, −sin·sx, sin·sy, cos·sy)` with `Scale = (sx, sy)`.
+  * `TimeGradient` follows the time of day `t` in hours. It rises over `Start → StartFade` and falls over `End → EndFade`; a fade end before its start wraps past midnight. Outside the fades it is 1 inside the span and 0 outside, and the result is `Minimum + (Maximum − Minimum) × g`. In Blender `t` is the scene custom property **`sto_time_of_day`** (0–24, default 0 = midnight, so night-time glows are on). A simple-expression driver reads it, so it works without Python auto-run. Change it under *Scene Properties → Custom Properties*.
 * `Color0` is a `Color` attribute node, multiplied by costume colour 0 when the costume supplies colours (a white colour 0 adds no node). Using colour 0 alone, without the vertex colour, lit ship hulls at full strength through their `Vertex_Color × 2` vertex-lighting term. Meshes without a colour stream are imported with a white `Color` attribute, because the engine's `Color0` is white then: ship window pods (`Federation_Ship_01`, `LitColor = Diffuse × Color0`) would otherwise render black.
 * Costume colours 1–3 replace the `ColorValue` ops named `Color1` … `Color3`. They are 8-bit and used unconverted, because the graph runs in gamma space.
 * Skin templates get the skin colour as costume colour 0 and keep their own `Color1` – `Color3`.
@@ -85,8 +89,7 @@ Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when
 * `DepthFade*` gives 1 and `CameraDist` gives 0.
 * `FresnelTerm_Advanced` uses the geometry normal; `Sphericalcoordsvs` uses the camera-space normal.
 * Refraction, screen colour, deferred decals, atmospheric scattering, parallax and function calls pass their main input through. Water relies on refraction and screen colour, so it renders dark.
-* `Oscillator` uses the value the material stored (`OscillatorValue`); the CPU-side formula is not known. `TimeGradient` uses its `FadeValue`.
-* `TexRotate` is static (the rotation rate is ignored), the HSL adjustment of `ColorTint4HSL_*` is skipped, and `TexCellScroll` shows frames without the cross-fade.
+* The HSL adjustment of `ColorTint4HSL_*` is skipped, and `TexCellScroll` shows frames without the cross-fade.
 * Environment reflections use Blender's world, not the material's `ReflectionTexture` (`0_from_sky_file` for most materials).
 
 All 611 templates in use build headless in Blender 5.2 without errors (one material per template).
