@@ -63,7 +63,7 @@ def sync_browser_list(context) -> None:
         return
 
     q = props.search_query.strip().lower()
-    limit = 500
+    limit = 0  # no cap: filling even 100,000+ rows takes well under a second
 
     if props.browser_mode == "RETAIL_SHIPS":
         catalog = get_ship_catalog()
@@ -120,6 +120,20 @@ def sync_browser_list(context) -> None:
                 if ch.anim_count > 0:
                     sub = f"{sub} • {ch.anim_count} anim{'s' if ch.anim_count != 1 else ''}"
                 entry.subtitle = sub
+    elif props.browser_mode == "PREFABS":
+        catalog = get_prop_catalog()
+        if catalog is not None:
+            for pr in catalog.search_props(
+                query=q, category="PREFABS", only_animated=props.only_animated_prefabs, limit=limit
+            ):
+                entry = items.add()
+                entry.name = f"{pr.display_name} ({pr.mesh_count} meshes)" if pr.mesh_count > 1 else pr.display_name
+                entry.vfs_path = pr.prop_id
+                entry.anim_count = pr.animated_parts
+                sub = pr.scope or pr.source
+                if pr.animated_parts > 0:
+                    sub = f"{sub} • {pr.animated_parts} animated part{'s' if pr.animated_parts != 1 else ''}"
+                entry.subtitle = sub
     elif props.browser_mode == "PROPS":
         catalog = get_prop_catalog()
         if catalog is not None:
@@ -171,7 +185,7 @@ def sync_browser_list(context) -> None:
             entry.name = os.path.basename(p)
             entry.subtitle = p
             count += 1
-            if count >= limit:
+            if limit > 0 and count >= limit:
                 break
     elif props.browser_mode == "SKELETONS":
         count = 0
@@ -183,7 +197,7 @@ def sync_browser_list(context) -> None:
             entry.name = os.path.basename(p)
             entry.subtitle = p
             count += 1
-            if count >= limit:
+            if limit > 0 and count >= limit:
                 break
     elif props.browser_mode == "ANIMATIONS":
         paths = vfs.search_atrks(query=q, limit=limit)
@@ -643,6 +657,7 @@ class STO_OT_import_prop(Operator):
                 skip_hidden=props.skip_hidden_meshes,
                 max_instances=props.max_prefab_instances,
                 tree_stats=tree_stats,
+                import_loop_animations=props.import_loop_animations,
             )
         except FileNotFoundError as exc:
             self.report({"WARNING"}, str(exc))
@@ -653,7 +668,9 @@ class STO_OT_import_prop(Operator):
             print(f"[STO] {msg}")
             self.report({"WARNING"}, f"{msg}. Raise 'Max Prefab Instances' (0 = unlimited) to import all of it.")
         else:
-            self.report({"INFO"}, f"Imported {len(objs)} mesh object(s) into '{col.name}'")
+            n_anim = int(col.get("sto_animated_parts", 0)) if hasattr(col, "get") else 0
+            extra = f", {n_anim} animated part(s) looping" if n_anim else ""
+            self.report({"INFO"}, f"Imported {len(objs)} mesh object(s){extra} into '{col.name}'")
         return {"FINISHED"}
 
 
@@ -726,6 +743,7 @@ class STO_OT_import_zone(Operator):
                 terrain_lod=props.terrain_lod,
                 terrain_layered=props.terrain_shading == "LAYERED",
                 max_placements=props.max_zone_objects,
+                import_animations=props.import_loop_animations,
                 progress=_progress,
             )
         except (FileNotFoundError, ValueError) as exc:
@@ -744,6 +762,7 @@ class STO_OT_import_zone(Operator):
             f"{st.get('interactables', 0):,} interactables" if props.import_zone_interactables else "",
             f"{st.get('fx', 0):,} FX" if props.import_zone_fx else "",
             f"{st.get('sounds', 0):,} sounds" if props.import_zone_sounds else "",
+            f"{st.get('animated_pivots', 0):,} looping animations" if st.get("animated_pivots") else "",
         ]
         msg = f"Imported {len(objs):,} objects ({st.get('unique_meshes', 0):,} unique meshes"
         msg += "".join(f", {e}" for e in extras if e) + f") into '{root.name}'"

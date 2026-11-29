@@ -25,6 +25,7 @@ from .character_assembler import assemble_rigged_costume
 from .material_builder import resolve_and_build_materials
 from .mesh_builder import build_blender_mesh
 from .ship_assembler import _filter_mset_models
+from .world_anim_builder import build_anim_chain
 
 
 def cryptic_trs_to_blender_matrix_4x4(
@@ -102,6 +103,7 @@ def import_prop(
     max_instances: int = DEFAULT_MAX_TREE_INSTANCES,
     max_depth: int = DEFAULT_MAX_TREE_DEPTH,
     tree_stats: Optional[ObjlibTreeStats] = None,
+    import_loop_animations: bool = True,
 ) -> Tuple[object, List[object]]:
     """Import an STO Prop, Weapon, Prefab tree, or Animated Object into Blender.
 
@@ -109,6 +111,10 @@ def import_prop(
     (``0`` = unlimited). Pass an ``ObjlibTreeStats`` as ``tree_stats`` to find out
     whether the prefab was truncated; the result is also stored on the collection as
     ``sto_tree_truncated`` / ``sto_tree_summary`` custom properties.
+
+    With ``import_loop_animations``, groups that carry a looping animation (spinning rings,
+    swaying or pulsing parts) get keyframes that repeat forever; see ``world_anim_builder``.
+    The number of animated nodes is stored on the collection as ``sto_animated_parts``.
     """
     if entry.source in ("dyncostume", "costume_prop"):
         parts, skel_path = catalog.resolve_animated_prop_parts(entry)
@@ -230,8 +236,9 @@ def import_prop(
         return mesh
 
     identity_mat = _to_mathutils_matrix(np.eye(4, dtype=np.float64))
+    animated = [0]
 
-    def _spawn(node: ObjlibInstanceNode, parent_obj=None, is_root: bool = False) -> None:
+    def _spawn(node: ObjlibInstanceNode, parent_obj=None, is_root: bool = False, path: str = "") -> None:
         local_mat = (
             identity_mat
             if is_root
@@ -239,24 +246,30 @@ def import_prop(
                 cryptic_trs_to_blender_matrix_4x4(node.pos, node.rot_pyr, node.scale, scale=scale)
             )
         )
-        if node.children:
+        path = f"{path}/{node.name}"
+        animate = import_loop_animations and node.anim is not None
+        if node.children or animate:
             empty_obj = bpy.data.objects.new(node.name[:63], None)
             col.objects.link(empty_obj)
             if parent_obj is not None:
                 empty_obj.parent = parent_obj
             empty_obj.matrix_local = local_mat
+            holder = empty_obj
+            if animate:
+                holder = build_anim_chain(bpy, empty_obj, node.anim, col, scale=scale, phase_key=path)
+                animated[0] += 1
 
             if node.mset_path:
                 mesh = _get_or_build_mesh(node.mset_path, node.model_name, node.material_swaps)
                 if mesh is not None:
                     mesh_obj = bpy.data.objects.new((node.model_name or node.name)[:63], mesh)
                     col.objects.link(mesh_obj)
-                    mesh_obj.parent = empty_obj
+                    mesh_obj.parent = holder
                     mesh_obj.matrix_local = identity_mat
                     all_objs.append(mesh_obj)
 
-            for child in node.children:
-                _spawn(child, parent_obj=empty_obj, is_root=False)
+            for i, child in enumerate(node.children):
+                _spawn(child, parent_obj=holder, is_root=False, path=f"{path}#{i}")
         elif node.mset_path:
             mesh = _get_or_build_mesh(node.mset_path, node.model_name, node.material_swaps)
             if mesh is not None:
@@ -268,4 +281,5 @@ def import_prop(
                 all_objs.append(mesh_obj)
 
     _spawn(root_node, parent_obj=None, is_root=True)
+    col["sto_animated_parts"] = animated[0]
     return col, all_objs

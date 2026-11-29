@@ -63,7 +63,13 @@ class StoImporterSceneProps(PropertyGroup):
             ("RETAIL_SHIPS", "Ships", "Import assembled retail & NPC starships with exact parts and materials"),
             ("SHIP_KIT", "Ship Kits", "Browse selectable mix-and-match ship kit families"),
             ("CHARACTERS", "Characters", "Import preassembled NPCs, playable species, bridge officers, and creatures"),
-            ("PROPS", "Props", "Import preassembled Object Library prefabs, rooms, weapons, and animated props"),
+            ("PROPS", "Props", "Import single props, weapons, and rigged animated props"),
+            (
+                "PREFABS",
+                "Prefabs",
+                "Import assembled Object Library prefabs (rooms, bridges, stations), with their looping "
+                "animated parts",
+            ),
             ("MAPS", "Maps", "Import whole maps / zones (placed static geometry from binned world cells)"),
             ("MODELS", "Models", "Browse individual .mset models in bins.hogg"),
             ("TEXTURES", "Textures", "Browse .wtex/.htex textures directly"),
@@ -112,8 +118,7 @@ class StoImporterSceneProps(PropertyGroup):
     prop_category: EnumProperty(
         name="Category",
         items=[
-            ("ALL", "All", "All props, prefabs, weapons, and animated objects"),
-            ("PREFABS", "Prefabs", "Multi-part assembled Object Library rooms, bridges, and kits"),
+            ("ALL", "All", "All props, weapons, and animated objects (prefabs have their own tab)"),
             ("ANIMATED", "Animated", "Rigged & dynamic objects, drones, turrets, and FX props"),
             ("WEAPONS", "Weapons", "Hand weapons, rifles, and melee props"),
             ("ENVIRONMENT", "Environment", "Single-mesh static environment props"),
@@ -126,6 +131,20 @@ class StoImporterSceneProps(PropertyGroup):
         description="Show only props with importable .Atrk animations",
         default=False,
         update=_on_filter_changed,
+    )
+    only_animated_prefabs: BoolProperty(
+        name="Only Animated Prefabs",
+        description="Show only prefabs with looping animated parts (spinning rings, swaying or pulsing parts)",
+        default=False,
+        update=_on_filter_changed,
+    )
+    import_loop_animations: BoolProperty(
+        name="Looping Animations",
+        description=(
+            "Keyframe the looping motion of animated prefab parts and map entries (spin, sway, pulse, "
+            "move). Each part gets keyframes for one cycle that repeat forever"
+        ),
+        default=True,
     )
     max_prefab_instances: IntProperty(
         name="Max Prefab Instances",
@@ -307,6 +326,8 @@ class STO_UL_browser_list(UIList):
             ic = "OUTLINER_OB_ARMATURE"
         elif mode == "PROPS":
             ic = "OUTLINER_COLLECTION"
+        elif mode == "PREFABS":
+            ic = "OUTLINER_OB_GROUP_INSTANCE"
         elif mode == "MAPS":
             ic = "WORLD"
         elif mode == "MODELS":
@@ -317,7 +338,7 @@ class STO_UL_browser_list(UIList):
             ic = "ACTION"
         else:
             ic = "ARMATURE_DATA"
-        if mode in ("RETAIL_SHIPS", "SHIP_KIT", "CHARACTERS", "PROPS") and getattr(item, "anim_count", 0) > 0:
+        if mode in ("RETAIL_SHIPS", "SHIP_KIT", "CHARACTERS", "PROPS", "PREFABS") and getattr(item, "anim_count", 0) > 0:
             row = layout.row(align=True)
             row.label(text=item.name, icon=ic)
             badge = row.row(align=True)
@@ -357,10 +378,10 @@ class STO_PT_main_panel(Panel):
         # Mode selector (two clean rows)
         mode_col = layout.column(align=True)
         row1 = mode_col.row(align=True)
-        for val in ("RETAIL_SHIPS", "SHIP_KIT", "CHARACTERS", "PROPS", "MAPS"):
+        for val in ("RETAIL_SHIPS", "SHIP_KIT", "CHARACTERS", "PROPS", "PREFABS"):
             row1.prop_enum(props, "browser_mode", val)
         row2 = mode_col.row(align=True)
-        for val in ("MODELS", "TEXTURES", "SKELETONS", "ANIMATIONS"):
+        for val in ("MAPS", "MODELS", "TEXTURES", "SKELETONS", "ANIMATIONS"):
             row2.prop_enum(props, "browser_mode", val)
 
         # Mode-specific filters above the shared browser list
@@ -378,6 +399,8 @@ class STO_PT_main_panel(Panel):
         elif props.browser_mode == "PROPS":
             layout.prop(props, "prop_category")
             layout.prop(props, "only_animated_props")
+        elif props.browser_mode == "PREFABS":
+            layout.prop(props, "only_animated_prefabs")
         elif props.browser_mode == "MAPS":
             layout.prop(props, "zone_category")
         elif props.browser_mode == "MODELS":
@@ -399,6 +422,8 @@ class STO_PT_main_panel(Panel):
         if vfs is not None and len(items) == 0 and not props.search_query:
             layout.operator("sto.refresh_index", text="Load Asset List", icon="FILE_REFRESH")
 
+        if len(items):
+            layout.label(text=f"{len(items):,} item{'s' if len(items) != 1 else ''}")
         if 0 <= idx < len(items):
             info_text = items[idx].subtitle or items[idx].vfs_path
             if info_text:
@@ -449,7 +474,14 @@ class STO_PT_main_panel(Panel):
             cap_row = pr_box.row()
             cap_row.enabled = props.import_skeleton and props.import_animations
             cap_row.prop(props, "max_character_anims")
-            pr_box.operator("sto.import_prop", text="Import Prop / Prefab", icon="IMPORT")
+            pr_box.operator("sto.import_prop", text="Import Prop", icon="IMPORT")
+        elif props.browser_mode == "PREFABS":
+            pf_box = layout.box()
+            pf_box.label(text="Prefab Options", icon="OUTLINER_OB_GROUP_INSTANCE")
+            pf_box.prop(props, "import_loop_animations")
+            pf_box.prop(props, "skip_collision_meshes")
+            pf_box.prop(props, "max_prefab_instances")
+            pf_box.operator("sto.import_prop", text="Import Prefab", icon="IMPORT")
         elif props.browser_mode == "MAPS":
             zn_box = layout.box()
             zn_box.label(text="Map / Zone Options", icon="WORLD")
@@ -461,6 +493,7 @@ class STO_PT_main_panel(Panel):
             col.prop(props, "import_zone_interactables")
             col.prop(props, "import_zone_fx")
             col.prop(props, "import_zone_sounds")
+            col.prop(props, "import_loop_animations")
             hide_row = zn_box.row()
             hide_row.enabled = props.import_zone_volumes
             hide_row.prop(props, "hide_technical_volumes")

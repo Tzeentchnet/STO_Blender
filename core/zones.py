@@ -28,6 +28,7 @@ from .cryptic_struct import (
 )
 from .hogg import HoggArchive, StoVfs
 from .modelheaders import StoModelHeaders
+from .world_anim import AnimLoop
 from .world_schema import WORLD_SCHEMA
 
 ZONE_ROOT = "bin/geobin/maps/"
@@ -102,6 +103,7 @@ class ZonePlacement:
     tint: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     flags: Dict[str, int] = field(default_factory=dict)
     parent_uid: int = 0  # uid of the owning interactable (doors, consoles, ...), 0 if none
+    animation_id: int = 0  # ZoneAnimation.id that moves this model, 0 if static
 
 
 @dataclass(slots=True)
@@ -117,6 +119,7 @@ class ZoneLight:
     intensity: float
     cast_shadows: bool
     parent_uid: int = 0
+    animation_id: int = 0
 
 
 @dataclass(slots=True)
@@ -181,6 +184,21 @@ class ZoneEmitter:
     matrix: Mat3x4
     parent_uid: int = 0
     props: Dict[str, Any] = field(default_factory=dict)
+    animation_id: int = 0
+
+
+@dataclass(slots=True)
+class ZoneAnimation:
+    """A ``WorldAnimationEntryParsed``: a looping motion that models, lights and FX link to by
+    ``animation_entry_id``. ``matrix`` is the pivot frame the motion happens in; it matches the
+    frame of the animated group (e.g. a ring of the Tzenkethi accelerator)."""
+
+    layer: str
+    id: int
+    parent_id: int  # parent_animation_entry_id: the animation this one rides on, 0 if none
+    matrix: Mat3x4
+    anim: AnimLoop
+    parent_uid: int = 0  # owning interactable
 
 
 @dataclass(slots=True)
@@ -196,6 +214,7 @@ class StoZone:
     interactables: List[ZoneInteractable] = field(default_factory=list)
     fx: List[ZoneEmitter] = field(default_factory=list)
     sounds: List[ZoneEmitter] = field(default_factory=list)
+    animations: List[ZoneAnimation] = field(default_factory=list)
 
 
 # WorldVolumeElement.volume_shape
@@ -445,6 +464,7 @@ class StoZoneCatalog:
         interactables: List[ZoneInteractable] = []
         fx: List[ZoneEmitter] = []
         sounds: List[ZoneEmitter] = []
+        animations: List[ZoneAnimation] = []
         unresolved: Dict[str, int] = {}
         wanted = {s.lower() for s in layers} if layers is not None else None
 
@@ -476,6 +496,7 @@ class StoZoneCatalog:
                     tint=tuple(float(c if c is not None else 1.0) for c in col),  # type: ignore[arg-type]
                     flags=flags,
                     parent_uid=int((bd.get("base_data") or {}).get("parent_entry_uid") or 0),
+                    animation_id=int(bd.get("animation_entry_id") or 0),
                 )
             )
 
@@ -498,7 +519,10 @@ class StoZoneCatalog:
                         warnings.append(f"{layer}/{key}: {exc}")
                         continue
                     stats["cells"] = stats.get("cells", 0) + 1
-                    for k in ("collision_entries", "sound_entries", "fx_entries", "volume_entries", "interaction_entries"):
+                    for k in (
+                        "collision_entries", "sound_entries", "fx_entries", "volume_entries", "interaction_entries",
+                        "animation_entries",
+                    ):
                         n = len(cell.get(k) or [])
                         if n:
                             stats[k] = stats.get(k, 0) + n
@@ -546,6 +570,7 @@ class StoZoneCatalog:
                                     intensity=float(l2.get("intensity") or 1.0),
                                     cast_shadows=bool(ld.get("cast_shadows")),
                                     parent_uid=int(lb.get("parent_entry_uid") or 0),
+                                    animation_id=int((le.get("base_light_data") or {}).get("animation_entry_id") or 0),
                                 )
                             )
                     if include_volumes:
@@ -559,6 +584,21 @@ class StoZoneCatalog:
                     if include_fx:
                         for fe in cell.get("fx_entries") or []:
                             fx.append(_decode_fx(fe, string_at, entry_matrix, layer, key))
+                    for ae in cell.get("animation_entries") or []:
+                        anim = AnimLoop.from_dict(ae.get("animation_properties"))
+                        if anim is None or not anim.is_animated or not ae.get("id"):
+                            continue
+                        ab = ae.get("base_data") or {}
+                        animations.append(
+                            ZoneAnimation(
+                                layer=layer,
+                                id=int(ae["id"]),
+                                parent_id=int(ae.get("parent_animation_entry_id") or 0),
+                                matrix=entry_matrix(ab),
+                                anim=anim,
+                                parent_uid=int(ab.get("parent_entry_uid") or 0),
+                            )
+                        )
                     if include_sounds:
                         for se in cell.get("sound_entries") or []:
                             sounds.append(_decode_sound(se, string_at, entry_matrix, layer, key))
@@ -572,12 +612,13 @@ class StoZoneCatalog:
         stats["interactables"] = len(interactables)
         stats["fx"] = len(fx)
         stats["sounds"] = len(sounds)
+        stats["animations"] = len(animations)
         if unresolved:
             top = sorted(unresolved.items(), key=lambda kv: -kv[1])[:10]
             warnings.append("unresolved models: " + ", ".join(f"{n} x{c}" for n, c in top))
         return StoZone(
             zone, strings, placements, lights, stats, warnings, layer_names,
-            volumes=volumes, interactables=interactables, fx=fx, sounds=sounds,
+            volumes=volumes, interactables=interactables, fx=fx, sounds=sounds, animations=animations,
         )
 
 
@@ -670,6 +711,7 @@ def _decode_fx(fe: Dict[str, Any], string_at, entry_matrix, layer: str, cell: st
         matrix=entry_matrix(base, fe.get("fx_scale")),
         parent_uid=int(base.get("parent_entry_uid") or 0),
         props=props,
+        animation_id=int(fe.get("animation_entry_id") or 0),
     )
 
 

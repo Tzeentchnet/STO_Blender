@@ -57,7 +57,7 @@ Coordinates are Cryptic world space: Y-up, feet. The Blender conversion is the u
 
 ### Other entries
 
-Each `d` cell also holds `light2_entries` / `light_entries` (`LightData`), `fx_entries`, `sound_entries`, `volume_entries`, `collision_entries`, `interaction_entries`, `animation_entries`, `altpivot_entries`, `wind_source_entries` and `occlusion_entries`. The importer turns lights into Blender lights, and volumes, interactables and FX / sound emitters into empties (below). Collision, animation, alt-pivot and wind entries are counted, not imported.
+Each `d` cell also holds `light2_entries` / `light_entries` (`LightData`), `fx_entries`, `sound_entries`, `volume_entries`, `collision_entries`, `interaction_entries`, `animation_entries`, `altpivot_entries`, `wind_source_entries` and `occlusion_entries`. The importer turns lights into Blender lights, volumes, interactables and FX / sound emitters into empties, and animation entries into keyframed pivots (below). Collision, alt-pivot and wind entries are counted, not imported.
 
 Every entry starts with `base_data` (`WorldCellEntryParsed`): `entry_bounds` (PYR rotation and position, as for models), `shared_bounds_idx`, and `parent_entry_uid`. A non-zero `parent_entry_uid` names the **interactable** that owns the entry. In Earth Spacedock, every owned model (330), light (45), FX (130) and sound (23) resolves to an interaction entry's `uid`. 169 interactables are themselves nested under another one, up to 3 levels deep (`interaction_child_idx` gives the child slot).
 
@@ -102,6 +102,14 @@ A volume with several tags (e.g. `FX` + `Water`) is filed under the first match 
 
 `WorldFXEntryParsed` has `fx_name_idx` (a zone string, e.g. `Cfx_Env_Gnd_Waterfx_Splash_Small`; empty for about two thirds of FX entries), `fx_hue`, `fx_condition_idx` / `fx_params_idx` / `fx_faction_idx`, `fx_scale` and detail flags. `WorldSoundEntryParsed` has `event_name_idx` (e.g. `Computers/Console6_Loop`), `editor_group_str_idx` (usually the model the sound belongs to), `sound_group_str_idx`, `dsp_str_idx` and `excluder_str_idx`.
 
+### Animated entries (`animation_entries`)
+
+`WorldAnimationEntryParsed` holds `id`, `parent_animation_entry_id`, the entry transform, and `animation_properties` (`WorldAnimationProperties`: the struct that Objlib groups carry, see [`.Bin` databases](bin-databases.md#objlibbin)). Models (`WorldDrawableEntryParsed`), lights (`WorldLightEntryParsed`) and FX (`WorldFXEntryParsed`) link to it by `animation_entry_id`.
+
+The entry's transform is the pivot frame. In `Luk_Goncra_BZ_System` (3 Tzenkethi accelerators and 6 field-generator floaters: 33 entries), every entry's matrix equals the matrix of the model it drives. The `RotationTime` axis is the frame's local axis: Z for the rings, which is the tube axis. Map entries store a concrete `TimeOffset` (0–100 s) where Objlib uses −1.
+
+The importer creates an `Anim_<id>` pivot (ARROWS empty) per entry in the layer's *Animation* collection, with the same chain of keyframed empties as prefabs. Linked models, lights and FX are parented into the chain with an inverse of the pivot's rest matrix, so they sit exactly where the map puts them at rest. A nested entry's pivot is parented the same way into its parent's chain. A top-level pivot is parented to its interactable (`parent_entry_uid`).
+
 ### Collection layout in Blender
 
 ```
@@ -109,6 +117,7 @@ STO_Zone_<zone>
 └── <zone>:<layer>
     ├── …/Geometry                  static models
     │   └── …/Geometry/Interactive  models owned by an interactable (parented to it)
+    ├── …/Animation                 Anim_<id> pivots and their keyframed _Move/_Sway/_Spin/_Pulse empties
     ├── …/Lights/<Directional|Point|Spot|Projector|Aux Spot>
     ├── …/Volumes/<type>            Water, Skyfade, FX, … (technical types hidden in the viewport)
     ├── …/Gameplay/Interactables    ARROWS empties (sto_uid, sto_interaction_class, sto_display_name_msg, …)
@@ -196,4 +205,4 @@ Recovered from `bitstream.c` / `structpack.c` in the client:
 
 ## Not imported (yet)
 
-FX and sound playback (only markers are placed), collision, interaction costume parts, animated entries, spline deformation, vertex lighting/paint colours and probe cubemaps. See the [Roadmap](../ROADMAP.md#props-prefabs--maps).
+FX and sound playback (only markers are placed), collision, interaction costume parts, spline deformation, vertex lighting/paint colours and probe cubemaps. See the [Roadmap](../ROADMAP.md#props-prefabs--maps).

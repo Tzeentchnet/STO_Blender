@@ -15,6 +15,7 @@ from .hogg import StoVfs
 from .index_cache import restore_catalog_state, save_catalog_state
 from .materials import CostumeGeoRecord, StoMaterialResolver
 from .modelheaders import StoModelHeaders
+from .world_anim import AnimLoop, parse_objlib_anim
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
 
@@ -51,6 +52,7 @@ class ObjlibGroupDef:
     model_name: str
     mset_path: str
     material_swaps: Dict[str, str] = field(default_factory=dict)
+    anim: Optional[AnimLoop] = None  # looping animation (WorldAnimationProperties), if any
 
 
 @dataclass(slots=True)
@@ -64,6 +66,7 @@ class ObjlibInstanceNode:
     model_name: str
     material_swaps: Dict[str, str] = field(default_factory=dict)
     children: List["ObjlibInstanceNode"] = field(default_factory=list)
+    anim: Optional[AnimLoop] = None
 
 
 # Defaults for Objlib tree expansion. The largest live prefab (a Shuttlebay wall kit)
@@ -128,6 +131,14 @@ class PropEntry:
     skel_path: str
     anim_count: int = 0
     uid: int = 0
+    animated_parts: int = 0  # Objlib: animated groups in the expanded tree (looping animations)
+
+    @property
+    def is_prefab(self) -> bool:
+        """Listed in the Prefabs browser: multi-part Objlib groups, and any with animated parts."""
+        return self.source == "objlib" and self.category != "WEAPONS" and (
+            self.category == "PREFABS" or self.animated_parts > 0
+        )
 
 
 def is_collision_or_helper_name(name: str, model_name: str = "") -> bool:
@@ -437,6 +448,7 @@ class StoPropCatalog:
                     break
 
             swaps = parse_objlib_material_swaps(tail, res) if len(tail) > 680 else {}
+            anim = parse_objlib_anim(rec, q)
             groups[uid] = ObjlibGroupDef(
                 uid=uid,
                 name=name,
@@ -446,6 +458,7 @@ class StoPropCatalog:
                 model_name=model_name,
                 mset_path=mset_path,
                 material_swaps=swaps,
+                anim=anim,
             )
 
         self._objlib_groups = groups
@@ -474,6 +487,27 @@ class StoPropCatalog:
                 total += _count_meshes(ch.child_uid)
             visiting.remove(g_uid)
             memo_counts[g_uid] = total
+            return total
+
+        memo_anim: Dict[int, int] = {}
+
+        def _count_animated(g_uid: int) -> int:
+            """Animated groups (with geometry below them) in the expanded tree, with repeats."""
+            cached = memo_anim.get(g_uid)
+            if cached is not None:
+                return cached
+            if g_uid in visiting:
+                return 0
+            gd = groups.get(g_uid)
+            if gd is None:
+                return 0
+            total = 1 if gd.anim is not None and _count_meshes(g_uid) > 0 else 0
+            visiting.add(g_uid)
+            for ch in gd.children:
+                if not is_collision_or_helper_name(ch.name):
+                    total += _count_animated(ch.child_uid)
+            visiting.remove(g_uid)
+            memo_anim[g_uid] = total
             return total
 
         for uid, gd in groups.items():
@@ -505,6 +539,7 @@ class StoPropCatalog:
                     skeleton_name="",
                     skel_path="",
                     uid=uid,
+                    animated_parts=_count_animated(uid),
                 )
             )
 
@@ -680,6 +715,7 @@ class StoPropCatalog:
                 model_name=gd.model_name if has_self_mesh else "",
                 material_swaps=merged_swaps,
                 children=child_nodes,
+                anim=gd.anim,
             )
 
         root_gd = groups.get(uid)
@@ -708,17 +744,28 @@ class StoPropCatalog:
         *,
         category: str = "ALL",
         only_animated: bool = False,
-        limit: int = 500,
+        limit: int = 0,
     ) -> List[PropEntry]:
+        """Search props. ``category`` "PREFABS" lists the Prefabs browser (``PropEntry.is_prefab``);
+        "ALL" lists everything else. ``only_animated`` means skeletal (.Atrk) animations for props,
+        and looping animated parts for prefabs. ``limit`` 0 = no limit."""
         self.ensure_loaded()
         q = query.strip().lower()
         cat = category.strip().upper()
         out: List[PropEntry] = []
         for entry in self.props:
-            if cat and cat != "ALL" and entry.category != cat:
-                continue
-            if only_animated and entry.anim_count <= 0:
-                continue
+            if cat == "PREFABS":
+                if not entry.is_prefab:
+                    continue
+                if only_animated and entry.animated_parts <= 0:
+                    continue
+            else:
+                if entry.is_prefab and entry.category == "PREFABS":
+                    continue
+                if cat and cat != "ALL" and entry.category != cat:
+                    continue
+                if only_animated and entry.anim_count <= 0:
+                    continue
             if q:
                 hay = f"{entry.display_name} {entry.prop_id} {entry.scope} {entry.category}".lower()
                 if q not in hay:

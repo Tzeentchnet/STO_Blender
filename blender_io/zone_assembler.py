@@ -7,6 +7,8 @@ Collection layout (one sub-tree per imported layer)::
         ├── .../Terrain                 the layer's heightfield terrain (one welded mesh, layered material)
         ├── .../Geometry                static models (shared meshes)
         │   └── .../Geometry/Interactive  models owned by an interactable (doors, consoles, ...)
+        ├── .../Animation               pivots and keyframed empties of looping animations; the
+        │                               models, lights and FX they move are parented to them
         ├── .../Lights/<type>           Blender lights, split by Cryptic light type
         ├── .../Volumes/<type>          water / sky fade / FX / occluder ... volumes (empties)
         ├── .../Gameplay/Interactables  interaction nodes (empties); owned entries are parented to them
@@ -36,6 +38,7 @@ from ..core.zones import (
     Mat3x4,
     StoZone,
     StoZoneCatalog,
+    ZoneAnimation,
     ZoneEmitter,
     ZoneEntry,
     ZoneInteractable,
@@ -50,6 +53,7 @@ from .mesh_builder import build_blender_mesh
 from .ship_assembler import _filter_mset_models
 from .terrain_builder import build_terrain_object
 from .texture_loader import load_vfs_texture
+from .world_anim_builder import build_anim_chain
 
 # Cryptic (x, y, z) Y-up -> Blender (x, -z, y) Z-up
 _BASIS = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
@@ -64,7 +68,7 @@ _LIGHT_TYPES = {
 }
 
 # Order of the category collections inside a layer collection
-_CATEGORY_ORDER = ("Terrain", "Geometry", "Lights", "Volumes", "Gameplay", "FX", "Sounds")
+_CATEGORY_ORDER = ("Terrain", "Geometry", "Animation", "Lights", "Volumes", "Gameplay", "FX", "Sounds")
 _GAMEPLAY_ORDER = ("Interactables", "Volumes")
 
 
@@ -254,6 +258,7 @@ def import_zone(
     terrain_lod: int = 0,
     terrain_layered: bool = True,
     max_placements: int = 0,
+    import_animations: bool = True,
     progress: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[object, List[object], StoZone]:
     """Import a binned zone. Each unique (model, LOD, material swaps) gets one Mesh shared by all
@@ -313,6 +318,23 @@ def import_zone(
     def attach(ob, parent_uid: int) -> None:
         if parent_uid and parent_uid in owners:
             _parent_keep_world(ob, parent_uid, owners, owner_inv)
+
+    # Looping animations: a pivot empty per animation entry, with its keyframed chain below it
+    anim_holders: Dict[Tuple[str, int], Tuple[object, object]] = {}  # -> (holder, rest world inverse)
+    if import_animations and zone.animations:
+        anim_holders = _build_zone_animations(bpy, mathutils, zone.animations, cols, scale, attach)
+
+    def animate(ob, layer: str, animation_id: int) -> bool:
+        """Parent ``ob`` into the chain of its animation without moving it at rest."""
+        hit = anim_holders.get((layer, animation_id)) if animation_id else None
+        if hit is None:
+            return False
+        holder, rest_inv = hit
+        world = ob.matrix_world.copy()
+        ob.parent = holder
+        ob.matrix_parent_inverse = rest_inv
+        ob.matrix_basis = world
+        return True
 
     mset_cache: Dict[str, Optional[MsetFile]] = {}
     mesh_cache: Dict[Tuple[str, str, int, Tuple[Tuple[str, str], ...]], object] = {}
@@ -404,9 +426,11 @@ def import_zone(
         if p.parent_uid:
             ob["sto_interactable_uid"] = p.parent_uid
             cols.get(p.layer, "Geometry", "Interactive").objects.link(ob)
-            attach(ob, p.parent_uid)
+            if not animate(ob, p.layer, p.animation_id):
+                attach(ob, p.parent_uid)
         else:
             cols.get(p.layer, "Geometry").objects.link(ob)
+            animate(ob, p.layer, p.animation_id)
         objs.append(ob)
 
     n_terrain_tris = 0
@@ -462,7 +486,8 @@ def import_zone(
             if ob is None:
                 continue
             cols.get(lt.layer, "Lights", _LIGHT_TYPES[lt.light_type][1]).objects.link(ob)
-            attach(ob, lt.parent_uid)
+            if not animate(ob, lt.layer, lt.animation_id):
+                attach(ob, lt.parent_uid)
             n_lights += 1
 
     n_volumes = 0
@@ -483,7 +508,8 @@ def import_zone(
         for em in emitters:
             ob = _spawn_emitter(bpy, mathutils, em, display, scale)
             cols.get(em.layer, cat).objects.link(ob)
-            attach(ob, em.parent_uid)
+            if not animate(ob, em.layer, em.animation_id):
+                attach(ob, em.parent_uid)
 
     cols.tidy(bpy.context.view_layer, hide_technical=hide_technical_volumes)
 
@@ -493,9 +519,52 @@ def import_zone(
     zone.stats["unique_meshes"] = sum(1 for m in mesh_cache.values() if m is not None)
     zone.stats["light_objects"] = n_lights
     zone.stats["volume_objects"] = n_volumes
+    zone.stats["animated_pivots"] = len(anim_holders)
     if progress is not None:
         progress(total, total)
     return root, objs, zone
+
+
+def _build_zone_animations(bpy, mathutils, animations: Sequence[ZoneAnimation], cols, scale: float, attach):
+    """Create a pivot empty per animation entry and keyframe its chain. A nested animation
+    (``parent_id``) rides on its parent's chain; a top-level one goes to its interactable.
+    Returns ``{(layer, id): (innermost chain object, inverse of the pivot's rest world matrix)}``."""
+    by_key = {(a.layer, a.id): a for a in animations}
+    worlds = {k: mathutils.Matrix(cryptic_mat3x4_to_blender(a.matrix, scale).tolist()) for k, a in by_key.items()}
+    out: Dict[Tuple[str, int], Tuple[object, object]] = {}
+    building: set = set()
+
+    def build(key) -> Optional[Tuple[object, object]]:
+        if key in out:
+            return out[key]
+        if key in building:  # cyclic parent ids: build without the parent
+            return None
+        building.add(key)
+        a = by_key[key]
+        pivot = bpy.data.objects.new(f"Anim_{a.id}"[:63], None)
+        pivot.empty_display_type = "ARROWS"
+        pivot.empty_display_size = 0.25
+        pivot.hide_render = True
+        cols.get(a.layer, "Animation").objects.link(pivot)
+        pivot.matrix_world = worlds[key]
+        parent = by_key.get((a.layer, a.parent_id)) if a.parent_id else None
+        hit = build((a.layer, a.parent_id)) if parent is not None else None
+        if hit is not None:
+            holder, rest_inv = hit
+            pivot.parent = holder
+            pivot.matrix_parent_inverse = rest_inv
+            pivot.matrix_basis = worlds[key]
+        else:
+            attach(pivot, a.parent_uid)
+        pivot["sto_animation_id"] = a.id
+        holder = build_anim_chain(bpy, pivot, a.anim, cols.get(a.layer, "Animation"), scale=scale)
+        out[key] = (holder, worlds[key].inverted())
+        building.discard(key)
+        return out[key]
+
+    for key in by_key:
+        build(key)
+    return out
 
 
 def _parent_keep_world(ob, parent_uid: int, owners: Dict[int, object], owner_inv: Dict[int, object]) -> None:

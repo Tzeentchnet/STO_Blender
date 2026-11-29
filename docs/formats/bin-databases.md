@@ -258,7 +258,7 @@ child_count × {
 tail ...                    model reference and material swaps (heuristic, below)
 ```
 
-**Animation (tail + 164, decoded by hand, not used yet):** `u32 present`, and if it is 1, `u32 size` (always 90) followed by a `WorldAnimationProperties` body in the plain binary encoding (see [Maps / zones](zones.md#plain-binary-encoding-dw-blobs-info-files)):
+**Animation (tail + 164, decoded by hand; [`core/world_anim.py`](../../core/world_anim.py)):** `u32 present`, and if it is 1, `u32 size` (always 90) followed by a `WorldAnimationProperties` body in the plain binary encoding (see [Maps / zones](zones.md#plain-binary-encoding-dw-blobs-info-files)):
 
 ```
 f32 TimeOffset              -1 in 2,751 of 2,989 groups (presumably a random phase)
@@ -266,7 +266,9 @@ f32 SwayAngle[3], SwayTime[3], RotationTime[3], ScaleAmount[3], ScaleTime[3], Tr
 u8  TranslationLoop, LocalSpace
 ```
 
-2,989 groups are animated: 1,727 rotate, 873 translate, 786 sway and 376 scale. They sit in 1,444 top-level prefabs, for example every bridge kit, the ship messhalls and `Tzenkethi_Space_Asteroid_Accelerator_01`, whose `Animated_Rings#N` groups spin their rings about local Z with `RotationTime.z` of 10 / −20 / 50, 7 / −12 / 30 and 2 / −5 / 17. Maps that place such a prefab carry the same values in their `animation_entries`. This offset holds in 144,571 of 149,665 records. Almost all of the other 5,081 are generated `…&` variants with a different tail. Check `present ∈ {0, 1}` and `size == 90` before trusting it.
+2,989 groups are animated: 1,727 rotate, 873 translate, 786 sway and 376 scale. They sit in 1,444 top-level prefabs, for example every bridge kit, the ship messhalls and `Tzenkethi_Space_Asteroid_Accelerator_01`, whose `Animated_Rings#N` groups spin their rings about local Z with `RotationTime.z` of 10 / −20 / 50, 7 / −12 / 30 and 2 / −5 / 17. Maps that place such a prefab carry the same values in their `animation_entries`. This offset holds in 144,571 of 149,665 records. Almost all of the other 5,081 are generated `…&` variants with a different tail. Check `present ∈ {0, 1}` and `size == 90` before trusting it. `parse_objlib_anim` does, and also drops the ~100 blocks that do not move anything, leaving 2,883 animated groups.
+
+A catalog entry's `animated_parts` counts the animated groups in its expanded tree (with repeats). The **Prefabs** browser lists every non-weapon Objlib entry that is a multi-part prefab or has animated parts (`PropEntry.is_prefab`: about 39,400, 5,600 of them animated). The **Props** browser lists the rest. On import, an animated node gets an empty for its static transform, and below it one empty per kind of motion (`_Move`, `_Sway`, `_Spin`, `_Pulse`), each keyed over one period with a Cycles modifier ([`blender_io/world_anim_builder.py`](../../blender_io/world_anim_builder.py)). Spins use `REPEAT_OFFSET`, so the angle keeps growing. Axes map as in [Conventions](conventions.md#coordinate-system): Cryptic X, Y, Z become Blender X, Z, −Y.
 
 **Tail (heuristic):**
 
