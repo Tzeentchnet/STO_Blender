@@ -180,6 +180,29 @@ def test_piggs_dirs_under_accepts_shard_and_piggs_folders(tmp_path: Path):
     assert sto_install.piggs_dirs_under(str(tmp_path / "missing")) == []
 
 
+def test_required_only_installs_are_recognized(tmp_path: Path):
+    piggs = _make_shard(tmp_path, "Live")
+    assert sto_install.patch_trivia(str(piggs)) == {}
+    assert not sto_install.is_required_only_install(str(piggs))
+
+    patch = piggs.parent / ".patch"
+    patch.mkdir()
+    trivia = patch / "patch_trivia.txt"
+    trivia.write_text(
+        "Trivia PatchProject StarTrekClient\n"
+        "Trivia PatchName ST.374.20261101a.22\n"
+        'Trivia PatchTimeReadable "2026-11-30 12:26:28"\n'
+        "Trivia PatchComplete RequiredOnly\n"
+    )
+    info = sto_install.patch_trivia(str(piggs))
+    assert info["PatchName"] == "ST.374.20261101a.22"
+    assert info["PatchTimeReadable"] == "2026-11-30 12:26:28"
+    assert sto_install.is_required_only_install(str(piggs))
+
+    trivia.write_text("Trivia PatchComplete Full\n")
+    assert not sto_install.is_required_only_install(str(piggs))
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

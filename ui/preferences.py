@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import Dict, Optional
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
@@ -16,6 +16,7 @@ from ..core.materials import StoMaterialResolver
 from ..core.modelheaders import StoModelHeaders
 from ..core.props import StoPropCatalog
 from ..core.ships import StoShipCatalog
+from ..core.sto_install import patch_trivia
 from ..core.zones import StoZoneCatalog
 
 _CACHED_VFS: Optional[StoVfs] = None
@@ -26,6 +27,8 @@ _CACHED_PROP_CATALOG: Optional[StoPropCatalog] = None
 _CACHED_MODEL_HEADERS: Optional[StoModelHeaders] = None
 _CACHED_ZONE_CATALOG: Optional[StoZoneCatalog] = None
 _CACHED_PIGGS_DIR: str = ""
+# The launcher's patch_trivia.txt for the loaded install (patch name, completeness).
+_CACHED_PATCH_INFO: Dict[str, str] = {}
 
 
 _BASE_PACKAGE = (__package__ or "").rpartition(".")[0]
@@ -46,7 +49,7 @@ def get_cache_dir() -> str:
 
 
 def get_vfs(piggs_dir: Optional[str] = None, force_reload: bool = False) -> Optional[StoVfs]:
-    global _CACHED_VFS, _CACHED_RESOLVER, _CACHED_CATALOG, _CACHED_MODEL_HEADERS, _CACHED_PIGGS_DIR
+    global _CACHED_VFS, _CACHED_RESOLVER, _CACHED_CATALOG, _CACHED_MODEL_HEADERS, _CACHED_PIGGS_DIR, _CACHED_PATCH_INFO
 
     if piggs_dir is None:
         prefs = get_addon_prefs()
@@ -70,6 +73,7 @@ def get_vfs(piggs_dir: Optional[str] = None, force_reload: bool = False) -> Opti
     _CACHED_CATALOG = StoShipCatalog(_CACHED_VFS, _CACHED_RESOLVER)
     _CACHED_MODEL_HEADERS = StoModelHeaders(_CACHED_VFS)
     _CACHED_PIGGS_DIR = piggs_dir
+    _CACHED_PATCH_INFO = patch_trivia(piggs_dir)
     return _CACHED_VFS
 
 
@@ -149,7 +153,7 @@ def peek_zone_catalog() -> Optional[StoZoneCatalog]:
 
 def close_vfs() -> None:
     global _CACHED_VFS, _CACHED_RESOLVER, _CACHED_CATALOG, _CACHED_CHARACTER_CATALOG, _CACHED_PROP_CATALOG, _CACHED_MODEL_HEADERS, _CACHED_PIGGS_DIR
-    global _CACHED_ZONE_CATALOG
+    global _CACHED_ZONE_CATALOG, _CACHED_PATCH_INFO
     if _CACHED_VFS is not None:
         _CACHED_VFS.close()
     _CACHED_VFS = None
@@ -160,6 +164,24 @@ def close_vfs() -> None:
     _CACHED_MODEL_HEADERS = None
     _CACHED_ZONE_CATALOG = None
     _CACHED_PIGGS_DIR = ""
+    _CACHED_PATCH_INFO = {}
+
+
+def install_is_required_only() -> bool:
+    """True when the loaded install holds only the launcher's required files, so most maps are missing."""
+    return _CACHED_VFS is not None and _CACHED_PATCH_INFO.get("PatchComplete", "").lower() == "requiredonly"
+
+
+def draw_required_only_warning(layout) -> None:
+    """Explain why most maps are missing from a launcher install of only the required files (no-op otherwise)."""
+    if not install_is_required_only():
+        return
+    col = layout.box().column(align=True)
+    col.label(text="Most maps are not downloaded", icon="ERROR")
+    col.label(text="The launcher installed only")
+    col.label(text="the files needed to start.")
+    col.label(text="A map downloads (and can be")
+    col.label(text="imported) once visited in game.")
 
 
 def _apply_verify_checksums(prefs) -> None:
@@ -248,6 +270,10 @@ class StoImporterPreferences(AddonPreferences):
                      f"{len(_CACHED_VFS.atrk_paths):,} anims",
                 icon="CHECKMARK",
             )
+            if _CACHED_PATCH_INFO.get("PatchName"):
+                when = _CACHED_PATCH_INFO.get("PatchTimeReadable", "")
+                box.label(text=f"Game patch: {_CACHED_PATCH_INFO['PatchName']}" + (f" ({when})" if when else ""), icon="INFO")
+            draw_required_only_warning(box)
             for name, reason in sorted(_CACHED_VFS.failed_archives.items()):
                 box.label(text=f"Skipped {name}: {reason}", icon="ERROR")
             for name in _CACHED_VFS.archives_with_pending_journal:

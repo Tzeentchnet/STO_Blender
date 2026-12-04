@@ -380,6 +380,36 @@ def autodetect_piggs_dir(shard: Optional[str] = None) -> Optional[str]:
     return installs[0].piggs_dir if installs else None
 
 
+# --------------------------------------------------------------------------- launcher patch state
+
+
+def patch_trivia(piggs_dir: str) -> Dict[str, str]:
+    """``Trivia <key> <value>`` lines of the launcher's ``<shard>/.patch/patch_trivia.txt`` (empty if absent).
+
+    Holds the patch name (``PatchName``, e.g. ``ST.374.20261101a.22``), its time and ``PatchComplete``.
+    """
+    path = os.path.join(os.path.dirname(os.path.normpath(piggs_dir)), ".patch", "patch_trivia.txt")
+    out: Dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.strip().split(None, 2)
+                if len(parts) >= 2 and parts[0] == "Trivia":
+                    out[parts[1]] = parts[2].strip().strip('"') if len(parts) > 2 else ""
+    except OSError:
+        pass
+    return out
+
+
+def is_required_only_install(piggs_dir: str) -> bool:
+    """True when the launcher installed only the files the game needs to start (``PatchComplete RequiredOnly``).
+
+    Such an install lacks most maps (and the environment textures and ambient sounds they use): the
+    client downloads them when a player first visits them.
+    """
+    return patch_trivia(piggs_dir).get("PatchComplete", "").lower() == "requiredonly"
+
+
 def _dedupe_paths(paths: Iterable[str]) -> List[str]:
     seen: set[str] = set()
     out: List[str] = []

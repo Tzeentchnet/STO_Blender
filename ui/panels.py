@@ -15,7 +15,7 @@ from bpy.props import (
 from bpy.types import Panel, PropertyGroup, UIList
 
 from .operators import sync_browser_list
-from .preferences import get_vfs
+from .preferences import draw_required_only_warning, get_vfs
 
 
 def _on_filter_changed(self, context) -> None:
@@ -483,6 +483,7 @@ class STO_PT_main_panel(Panel):
             pf_box.prop(props, "max_prefab_instances")
             pf_box.operator("sto.import_prop", text="Import Prefab", icon="IMPORT")
         elif props.browser_mode == "MAPS":
+            draw_required_only_warning(layout)
             zn_box = layout.box()
             zn_box.label(text="Map / Zone Options", icon="WORLD")
             zn_box.prop(props, "zone_layers")
