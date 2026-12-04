@@ -6,6 +6,7 @@ import os
 import pytest
 
 from STO_Blender.core.hogg import HoggArchive, StoVfs, autodetect_piggs_dir
+from STO_Blender.core.sto_install import is_required_only_install
 
 PIGGS_DIR = autodetect_piggs_dir()
 
@@ -14,7 +15,8 @@ PIGGS_DIR = autodetect_piggs_dir()
 def test_hogg_archive_bins_and_journal():
     bins_path = os.path.join(PIGGS_DIR, "bins.hogg")
     with HoggArchive(bins_path) as arc:
-        assert len(arc.entries) > 40000
+        # A launcher install of only the required files lacks most map bins (about 37k entries, not 57k).
+        assert len(arc.entries) > (30000 if is_required_only_install(PIGGS_DIR) else 40000)
         # Verify both uncompressed and zlib-compressed entries read cleanly
         sample_mset = next(p for p in arc.entries if p.endswith(".mset"))
         data = arc.read_entry(arc.entries[sample_mset])

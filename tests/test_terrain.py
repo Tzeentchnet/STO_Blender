@@ -7,6 +7,7 @@ import zlib
 
 import numpy as np
 import pytest
+from conftest import skip_unless_installed
 
 from STO_Blender.blender_io.terrain_builder import (
     compute_layer_weights,
@@ -264,6 +265,7 @@ def _collision_vertices(blob: bytes) -> np.ndarray:
 def test_live_terrain_matches_collision_mesh():
     vfs = StoVfs(PIGGS_DIR)
     try:
+        skip_unless_installed(vfs, SFA_ZONE + "/terrain_default_models_0.hogg")
         blocks = list_terrain_blocks(vfs, SFA_ZONE)
         assert [b.name for b in blocks] == ["default"]
         assert blocks[0].model_lods == [0, 1, 2, 3]
@@ -324,6 +326,7 @@ def test_live_terrain_materials_and_weights():
 
         # This tile delta-codes its blend weights; they used to drift by -1/255 per vertex.
         zone = "bin/geobin/maps/planets/rom/rom_nopada_desert_ground/rom_nopada_desert_ground.zone"
+        skip_unless_installed(vfs, zone + "/terrain_default_models_0.hogg")
         arc = HoggArchive.from_bytes(vfs.read_bytes(zone + "/terrain_default_models_0.hogg"))
         try:
             ent = next(e for e in arc.entries.values() if e.path.lower().endswith("x0_z5.mset"))

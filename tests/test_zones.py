@@ -9,6 +9,7 @@ import types
 
 import numpy as np
 import pytest
+from conftest import skip_unless_installed
 
 from STO_Blender.core.cryptic_struct import (
     BinaryReader,
@@ -19,6 +20,7 @@ from STO_Blender.core.cryptic_struct import (
     unpack_bitpacked_struct,
 )
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
+from STO_Blender.core.sto_install import is_required_only_install
 from STO_Blender.core.zones import pyr_to_mat3, trs_to_mat3x4
 
 PIGGS_DIR = autodetect_piggs_dir()
@@ -229,7 +231,9 @@ def test_live_esd_zone_decodes():
     try:
         cat = StoZoneCatalog(vfs, StoModelHeaders(vfs))
         cat.ensure_loaded()
-        assert len(cat.zones) > 500
+        # A launcher install of only the required files holds about 140 of the zones.
+        assert len(cat.zones) > (100 if is_required_only_install(PIGGS_DIR) else 500)
+        skip_unless_installed(vfs, ESD_ZONE + "/world_cells_shared.info")
         z = cat.get_zone(ESD_ZONE)
         assert z is not None and "default" in z.layers
         zone = cat.load_zone(z, layers=["default"])
@@ -268,6 +272,7 @@ def test_main_layers_fall_back_when_default_is_empty():
     assert ZoneEntry("p", "z", "c", ["default", "x"], 0).main_layers == ["default"]
 
 
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
 def test_live_genesis_zone_imports_from_generated_layer():
     """Bre_Zaria_Ground keeps everything in 'genesisinterior_1'; its 'default' layer is empty."""
     from STO_Blender.core.modelheaders import StoModelHeaders
@@ -276,7 +281,9 @@ def test_live_genesis_zone_imports_from_generated_layer():
     vfs = StoVfs(PIGGS_DIR)
     try:
         cat = StoZoneCatalog(vfs, StoModelHeaders(vfs))
-        z = cat.get_zone("bin/geobin/maps/indoor/bre/bre_zaria_ground/bre_zaria_ground.zone")
+        path = "bin/geobin/maps/indoor/bre/bre_zaria_ground/bre_zaria_ground.zone"
+        skip_unless_installed(vfs, path + "/world_cells_shared.info")
+        z = cat.get_zone(path)
         assert z is not None and z.main_layers == ["genesisinterior_1"]
         assert not cat.load_zone(z, layers=["default"]).placements
         zone = cat.load_zone(z, layers=z.main_layers)
@@ -384,6 +391,7 @@ def test_live_esd_zone_non_mesh_entries():
     vfs = StoVfs(PIGGS_DIR)
     try:
         cat = StoZoneCatalog(vfs, StoModelHeaders(vfs))
+        skip_unless_installed(vfs, ESD_ZONE + "/world_cells_shared.info")
         zone = cat.load_zone(cat.get_zone(ESD_ZONE), layers=["default"])
         assert zone.volumes and zone.interactables and zone.fx and zone.sounds
         assert {v.category for v in zone.volumes} >= {"Water", "Skyfade", "Occluder"}

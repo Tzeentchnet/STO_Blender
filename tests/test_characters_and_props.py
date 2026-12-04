@@ -76,11 +76,11 @@ def test_character_catalog_tholian_and_species():
         assert any(e.category == "BOFF" for e in cat.characters)
         assert any(e.category == "NPC" for e in cat.characters)
 
-        # Tholian Captain (Core_Alien_H6, 11 parts, L/R arm material mirroring, 97 animations)
+        # Tholian Captain (Core_Alien_H6, 11 parts, L/R arm material mirroring; 97 animations in 2026-11, 108 by 2026-12)
         cap = cat.get_character("Tholian_Captain_01")
         assert cap is not None
         assert "skel_core_alien_h6.skel" in cap.skel_path.lower()
-        assert cap.anim_count == 97
+        assert cap.anim_count >= 97  # patches keep adding clips
         cap_parts, cap_skel = cat.resolve_character_parts(cap)
         assert len(cap_parts) == 11
         assert cap_skel and "skel_core_alien_h6.skel" in cap_skel.lower()
@@ -89,11 +89,11 @@ def test_character_catalog_tholian_and_species():
         assert by_cgeo["M_Tholian_Armr_01"].material_name == "M_Tholian_Captain_Torsob_02_Character_Tholian_Translucent_Dkred"
         assert by_cgeo["M_Tholian_Captain_Torso_2023_01"].material_name == "M_Tholian_Captain_Torso_2023_01_Character_Tholian_Test_03"
 
-        # Tholian EV-Suit Combat Captain (Core_Alien_H6_B, 10 parts): 4 own backpack clips + 97 inherited Core_Alien_H6 clips
+        # Tholian EV-Suit Combat Captain (Core_Alien_H6_B, 10 parts): 4 own backpack clips + the inherited Core_Alien_H6 clips
         ev = cat.get_character("Tholian_Evsuit_Combat_Captain_01")
         assert ev is not None
         assert "skel_core_alien_h6_b.skel" in ev.skel_path.lower()
-        assert ev.anim_count == 101
+        assert ev.anim_count == cap.anim_count + 4
         ev_parts, _ = cat.resolve_character_parts(ev)
         assert len(ev_parts) == 10
 
