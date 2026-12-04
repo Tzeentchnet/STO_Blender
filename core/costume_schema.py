@@ -127,7 +127,7 @@ COSTUME_SCHEMA = {
         ('pcTextureName', 0x1020000510008, 0, ''),
         ('}', 0x2, 0, ''),
     )),
-    'PCArtistCostumeData': (104, (
+    'PCArtistCostumeData': (112, (
         ('PCArtistCostumeData', 0x0, 0, ''),
         ('{', 0x1, 0, ''),
         ('CollisionInfo', 0x100012, 0, ''),
@@ -142,6 +142,8 @@ COSTUME_SCHEMA = {
         ('eaFX', 0x1020000540014, 24, 'PCFX'),
         ('FXSwap', 0x1020000140014, 16, 'PCFXSwap'),
         ('eaFXSwap', 0x1020000540014, 16, 'PCFXSwap'),
+        ('FXSwapList', 0x1020000140014, 8, 'PCFXSwapListRefCont'),
+        ('eaFXSwapList', 0x1020000540014, 8, 'PCFXSwapListRefCont'),
         ('SoundPack', 0x1020000100012, 0, ''),
         ('hSoundPack', 0x1020000500012, 0, ''),
         ('ConstantBits', 0x1020000140014, 8, 'PCBitName'),
@@ -251,6 +253,12 @@ COSTUME_SCHEMA = {
         ('pcOldName', 0x1020080910008, 0, ''),
         ('pcNewName', 0x1020080910008, 0, ''),
         ('\n', 0x2, 0, ''),
+    )),
+    'PCFXSwapListRefCont': (8, (
+        ('PCFXSwapListRefCont', 0x0, 0, ''),
+        ('{', 0x1, 0, ''),
+        ('hPCFXSwapList', 0x1000000100012, 0, ''),
+        ('}', 0x2, 0, ''),
     )),
     'PCFlightControls': (12, (
         ('PCFlightControls', 0x0, 0, ''),
@@ -397,7 +405,7 @@ COSTUME_SCHEMA = {
         ('Height', 0x1020000000007, 0, ''),
         ('Stance', 0x1020000110008, 0, ''),
         ('TexWords', 0x1020000140014, 16, 'PCTexWords'),
-        ('ArtistData', 0x1020000100014, 104, 'PCArtistCostumeData'),
+        ('ArtistData', 0x1020000100014, 112, 'PCArtistCostumeData'),
         ('eaProceduralSoundFX', 0x1020000140014, 8, 'PCProceduralSoundFX'),
         ('EngineFX', 0x1020000540014, 8, 'PCProceduralSoundFX'),
         ('ColorSkin', 0x1020000080003, 4, ''),
