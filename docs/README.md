@@ -21,6 +21,7 @@ Everything here is written from the parser source in [`core/`](../core/) and the
 | [Terrain](formats/terrain.md) | Zone heightfield tiles: what the `.mset` streams mean in a terrain tile, `.Atl` material sets, `.Color` tint maps, the game's terrain shader, PhysX collision copies | [`core/terrain.py`](../core/terrain.py), [`blender_io/terrain_builder.py`](../blender_io/terrain_builder.py) |
 | [Materials & textures](formats/materials.md) | Texture channel suffixes, material resolution order, shader kinds, how Principled BSDF nodes are wired | [`core/materials.py`](../core/materials.py), [`blender_io/material_builder.py`](../blender_io/material_builder.py) |
 | [Roadmap](ROADMAP.md) | Known gaps, deferred work and possible future features | — |
+| [Neverwinter plan](neverwinter_plan.md) | Probe of a Neverwinter install: what already works, schema and decoder differences, and the plan for a Neverwinter import profile | — |
 
 ## How the pieces fit together
 
