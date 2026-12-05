@@ -2,6 +2,17 @@
 
 A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importing *Star Trek Online* (`.hogg`, `.mset`, `.wtex`, `.htex`, `.skel`) assets directly from your game installation (`piggs/`), built around [PlumberTaskForce/Datamining-Guide](https://github.com/PlumberTaskForce/Datamining-Guide) format knowledge with zero required external tools.
 
+## Examples
+
+| | |
+|---|---|
+| ![Sovereign-class retail ship with hull, window lights and game shader materials](docs/images/sov_graph_0.png) | ![Starfleet Academy zone with layered terrain, placed buildings, trees and the bridge](docs/images/sfa_LAYERED_overview.png) |
+| **Retail ship**: a Sovereign-class preset assembled from `Species.Bin` + `Playercostume.Bin`, with materials rebuilt from the game's shader graphs (hull tint, lit windows, emission). | **Whole zone**: Starfleet Academy with heightfield terrain in layered terrain materials, plus every placed building, tree and prop. |
+
+![Aetherian admiral Thaseen Fei with costume colours, glowing eyes and patterned uniform](docs/images/Aetherian_Admiral_Thaseen_Fei_F_Reveal_01_view2.png)
+
+**Character**: the Aetherian admiral Thaseen Fei, imported from `Playercostume.Bin` with the costume's own colours, emissive eyes and halo, and detail-patterned uniform.
+
 ## Key Blender 5.2 Features
 - **Direct `.hogg` Virtual File System**: Reads `bins.hogg`, `data.hogg`, and `texture*.hogg` (including DataList Journals) directly on disk without extracting 100+ GB of unpacked files.
 - **NumPy-Vectorized `.mset` Geometry Decoding**: Vectorized Cryptic 2-bit delta decompression and `mesh.*.foreach_set()` population for vertices, triangles, custom split normals, dual UV maps, vertex colors, subobject materials, and bone weights.
@@ -18,7 +29,7 @@ A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importin
 - [docs/ROADMAP.md](docs/ROADMAP.md): known gaps and deferred / future work.
 
 ## Installation in Blender 5.2
-1. Install the packaged extension ZIP at `dist/sto_importer-1.3.0.zip` (build it with Blender's extension builder if needed).
+1. Install the packaged extension ZIP at `dist/sto_importer-1.4.0.zip` (build it with Blender's extension builder if needed).
 2. In Blender 5.2: **Edit -> Preferences -> Get Extensions -> Install from Disk** (or symlink/copy into `%APPDATA%\Blender Foundation\Blender\5.2\extensions\user_default\sto_importer`).
 3. Enable **Star Trek Online Importer** and verify the **STO Piggs Directory** (`G:\SteamLibrary\steamapps\common\Star Trek Online\Star Trek Online\Live\piggs` or click **Auto-Detect**).
 4. Open the **3D Viewport -> N-Panel -> STO Importer** tab (or **File -> Import** for standalone `.mset`, `.wtex`/`.htex`, `.skel` files).
