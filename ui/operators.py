@@ -40,6 +40,20 @@ from .preferences import (
 )
 
 
+def _apply_material_options(context, resolver, props) -> None:
+    """Copy the panel's material options onto the resolver used by the import.
+
+    Refraction needs EEVEE ray tracing: without it the dithered Refraction BSDF looks worse than
+    blended transparency, so the option turns ray tracing on for the scene.
+    """
+    resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+    resolver.use_refraction = resolver.use_shader_graphs and bool(getattr(props, "refraction", False))
+    if resolver.use_refraction:
+        eevee = getattr(context.scene, "eevee", None)
+        if eevee is not None and hasattr(eevee, "use_raytracing"):
+            eevee.use_raytracing = True
+
+
 def _find_target_armature(context):
     obj = getattr(context, "active_object", None)
     if obj is not None:
@@ -378,7 +392,7 @@ class STO_OT_import_mset_vfs(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
-        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+        _apply_material_options(context, resolver, props)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -435,7 +449,7 @@ class STO_OT_import_retail_ship(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
-        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+        _apply_material_options(context, resolver, props)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -486,7 +500,7 @@ class STO_OT_import_ship_kit(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
-        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+        _apply_material_options(context, resolver, props)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -562,7 +576,7 @@ class STO_OT_import_character(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
-        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+        _apply_material_options(context, resolver, props)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -628,7 +642,7 @@ class STO_OT_import_prop(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
-        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+        _apply_material_options(context, resolver, props)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
@@ -705,7 +719,7 @@ class STO_OT_import_zone(Operator):
             return {"CANCELLED"}
 
         props = context.scene.sto_importer
-        resolver.use_shader_graphs = bool(getattr(props, "game_shader_graphs", True))
+        _apply_material_options(context, resolver, props)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
         layers = None if props.zone_layers == "ALL" else zone.main_layers

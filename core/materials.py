@@ -249,6 +249,8 @@ class StoMaterialResolver:
         # Build materials from the game's shader-template graphs (``core/material_db.py``) when
         # the material has one; otherwise (or when False) use the texture-channel heuristics below.
         self.use_shader_graphs = True
+        # Graph materials that read the screen colour use a Refraction BSDF instead of transparency.
+        self.use_refraction = False
         self._material_db: Optional[MaterialDatabase] = None
         self._mat_index: Dict[str, List[str]] = {}
         self._materials_bin: Optional[PackedStructBin] = None

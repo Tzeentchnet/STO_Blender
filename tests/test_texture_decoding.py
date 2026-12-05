@@ -12,7 +12,13 @@ import pytest
 from STO_Blender.core.dds import decode_bc1, decode_dds, dds_size, parse_dds_header
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.mset import unpack_packdata_block
-from STO_Blender.core.wtex import DecodedTexture, decode_texture_bytes, ensure_texture_pixels, set_texture_pixels
+from STO_Blender.core.wtex import (
+    DecodedTexture,
+    decode_texture_bytes,
+    ensure_texture_pixels,
+    set_texture_pixels,
+    wtex_header_dxt5nm,
+)
 
 PIGGS_DIR = autodetect_piggs_dir()
 ADDON_ROOT = Path(__file__).resolve().parents[1]
@@ -130,6 +136,43 @@ def test_wtex_pixels_are_optional():
     assert ensure_texture_pixels(tex).shape == (4, 4, 4)
     full = decode_texture_bytes(wtex, name="Rock_D")
     assert np.allclose(full.rgba, tex.rgba)
+
+
+def test_wtex_header_dxt5nm_mark():
+    dds = _dds(4, 4, _bc1_block(), fourcc=b"DXT1")
+
+    def wtex(word4):
+        return struct.pack("<5I", 20, 0, 4, 4, word4) + dds
+
+    assert wtex_header_dxt5nm(wtex(0x73800800)) is True  # format field (bits 24-26) = 3
+    assert wtex_header_dxt5nm(wtex(0x33800800)) is True
+    assert wtex_header_dxt5nm(wtex(0x01000800)) is False  # RGB normal map (Common_FlatNormal_N)
+    assert wtex_header_dxt5nm(wtex(0x02008800)) is False
+    assert wtex_header_dxt5nm(dds) is None  # bare DDS / .htex: no header
+    assert decode_texture_bytes(wtex(0x73800800), decode_pixels=False).dxt5nm is True
+    assert decode_texture_bytes(dds, decode_pixels=False).dxt5nm is None
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_live_wtex_dxt5nm_mark_matches_texels():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        for stem, want in (
+            ("common_flatnormal_n", False),  # RGB (0.5, 0.5, 1), alpha 1: read as DXT5nm, X would be +1
+            ("common_flatnormal_alpha_low_n", False),
+            ("ship_aet_aetd1_type1_nx", True),
+            ("c_head_aetherian_01_nx", True),
+        ):
+            path = vfs.resolve_texture_path(stem, prefer_htex=False)
+            tex = decode_texture_bytes(vfs.read_bytes(path), source_path=path, reconstruct_normals=False)
+            assert tex.dxt5nm is want, stem
+            mean = tex.rgba.reshape(-1, 4).mean(0)
+            if want:  # DXT5nm: X in alpha, Y in green, red and blue unused
+                assert mean[0] < 0.05 and mean[2] < 0.05
+            else:
+                assert mean[2] > 0.9
+    finally:
+        vfs.close()
 
 
 def test_set_texture_pixels_reports_rebuilt_normal_z():

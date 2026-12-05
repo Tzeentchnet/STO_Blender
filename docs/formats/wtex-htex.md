@@ -22,7 +22,7 @@ else:
     payload = raw[hdr_size:]
 ```
 
-The rest of the `.wtex` header (bytes `4 … hdr_size`) is **not interpreted**. Dimensions, format and flags are taken from the payload instead.
+Of the rest of the `.wtex` header (bytes `4 … hdr_size`) only one field is read: bits 24–26 of the u32 at offset 16 hold the texture's storage format, and **3 means DXT5nm** (X in alpha, Y in green, red and blue unused). Over all 6,517 game normal maps this matches the texels exactly; the shader-graph builder uses it for `TextureNormalDXT5nm`'s `IsDXT5nm` (`wtex_header_dxt5nm`). Dimensions and pixel format are taken from the payload.
 
 ## Payload types
 

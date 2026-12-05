@@ -128,6 +128,53 @@ def test_material_graph_engine_tint():
     assert not g.engine_tint
 
 
+def _const_out(op_type: str, values: dict, inputs: dict, output: str = "result", screen_value: float = 0.0):
+    """Evaluate one op with constant inputs. Everything folds, so the fake material gets no nodes."""
+    from types import SimpleNamespace
+
+    from STO_Blender.blender_io.shader_graph_builder import GraphTranslator
+    from STO_Blender.core.material_db import OpDef, OpInputDef
+
+    defn = OpDef(name=op_type, inputs={k.lower(): OpInputDef(k, n) for k, n in inputs.items()})
+    op = GraphOp(name="op", op_type=op_type, values={k.lower(): v for k, v in values.items()}, defn=defn)
+    graph = MaterialGraph(material="m", template="t", ops={"op": op}, output="")
+    mat = SimpleNamespace(node_tree=SimpleNamespace(nodes=None, links=None))
+    tr = GraphTranslator(mat, graph, load_image=lambda name: None, screen_value=screen_value)
+    v = tr.out("op", output)
+    return tuple(v.xyz()) + (v.w(),), tr.unsupported
+
+
+def test_retail_math_ops():
+    v, unsupported = _const_out("distance", {"A": (1, 2, 3, 4), "B": (0, 0, 3, 2)}, {"A": 4, "B": 4})
+    assert v[0] == pytest.approx(3.0) and not unsupported  # sqrt(1 + 4 + 0 + 4)
+    v, unsupported = _const_out("exponent", {"Base": (2, 3, 4, 5), "Exponent": (3,)}, {"Base": 4, "Exponent": 1})
+    assert v[:3] == pytest.approx((8.0, 27.0, 64.0)) and not unsupported
+    v, unsupported = _const_out("slider-1", {"A": (-0.5,)}, {"A": 1})
+    assert v == pytest.approx((-0.5,) * 4) and not unsupported
+
+
+def test_retail_texcoord_ops():
+    tc_in = {"TexCoord": 2, "Scale": 1}
+    v, unsupported = _const_out("texuniformscale", {"TexCoord": (0.25, 0.5, 7, 9), "Scale": (4,)}, tc_in)
+    assert v == pytest.approx((1.0, 2.0, 0.0, 0.0)) and not unsupported  # zw = 0
+    # No depth: the projection adds nothing to the texcoord.
+    ins = {"TexCoord": 2, "Normal": 4, "Depth": 1}
+    v, unsupported = _const_out("textureprojection", {"TexCoord": (0.25, 0.5), "Depth": (0,)}, ins)
+    assert v[:2] == pytest.approx((0.25, 0.5)) and not unsupported
+
+
+def test_depthfadelog_is_background_colour():
+    ins = {"FadeEnd": 1, "Bias": 1, "BackgroundColor": 4, "ForegroundColor": 4}
+    vals = {"FadeEnd": (100,), "Bias": (5.2,), "BackgroundColor": (0.7, 0.29, 0.0, 1.0), "ForegroundColor": (1, 0.6, 0, 1)}
+    v, unsupported = _const_out("depthfadelog", vals, ins)
+    assert v == pytest.approx((0.7, 0.29, 0.0, 1.0)) and not unsupported
+
+
+def test_screencolor_texcoord_reads_the_screen():
+    v, _ = _const_out("screencolor_texcoord", {}, {"TexCoord": 2}, screen_value=1.0)
+    assert v == pytest.approx((1.0, 1.0, 1.0, 1.0))
+
+
 # ---------------------------------------------------------------------------------------------
 # Live install
 # ---------------------------------------------------------------------------------------------

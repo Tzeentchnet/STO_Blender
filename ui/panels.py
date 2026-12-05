@@ -283,6 +283,16 @@ class StoImporterSceneProps(PropertyGroup):
         ),
         default=True,
     )
+    refraction: BoolProperty(
+        name="Refraction",
+        description=(
+            "See-through surfaces that show what is behind them (crystal shells, glass) use a "
+            "Refraction BSDF that shifts the view through the facets, like the game. These materials "
+            "become Dithered and the scene's EEVEE ray tracing is turned on; without ray tracing they "
+            "look worse than the default. Needs Game Shader Graphs"
+        ),
+        default=False,
+    )
     pack_textures: BoolProperty(name="Pack Textures (.blend)", default=True)
     include_winpods: BoolProperty(name="Include Windows/Winpods", default=True)
     include_decals: BoolProperty(name="Include Decals/Nameplates", default=False)
@@ -523,6 +533,9 @@ class STO_PT_main_panel(Panel):
         col.prop(props, "lod_index")
         col.prop(props, "import_materials")
         col.prop(props, "game_shader_graphs")
+        sub = col.row()
+        sub.active = props.game_shader_graphs
+        sub.prop(props, "refraction")
         col.prop(props, "prefer_htex")
         col.prop(props, "pack_textures")
         col.prop(props, "skip_hidden_meshes")

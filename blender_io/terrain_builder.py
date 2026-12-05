@@ -26,6 +26,7 @@ import numpy as np
 
 from ..core.mset import cryptic_to_blender_vec3
 from ..core.terrain import TerrainLoadResult, TerrainMaterialDef, TerrainMosaic, build_color_mosaic
+from .shader_graph_builder import NORMAL_FLIP_GREEN
 
 # Welding grid: tile UVs are quantized to ~1/16 ft, so 1/32 ft keeps distinct vertices apart.
 _WELD_XZ = 32.0
@@ -380,7 +381,19 @@ def _layered_material(bpy, name: str, tint_image, layers: List[dict]):
             tex.location = loc
             tex.parent = frame
             links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
-            links.new(tex.outputs["Color"], g.inputs[key])
+            col = tex.outputs["Color"]
+            if key == "Normal" and NORMAL_FLIP_GREEN:
+                # Tile binormals run along +t of UV 1, the layer's -V: same green flip as models.
+                flip = nodes.new("ShaderNodeVectorMath")
+                flip.operation = "MULTIPLY_ADD"
+                flip.label = "flip green"
+                flip.location = (loc[0] + 150, loc[1] - 200)
+                flip.inputs[1].default_value = (1.0, -1.0, 1.0)
+                flip.inputs[2].default_value = (0.0, 1.0, 0.0)
+                flip.parent = frame
+                links.new(col, flip.inputs[0])
+                col = flip.outputs[0]
+            links.new(col, g.inputs[key])
             links.new(tex.outputs["Alpha"], g.inputs[f"{key} Alpha"])
         sums = (
             ("Color", "ShaderNodeVectorMath", g.outputs["Color"]),

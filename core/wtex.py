@@ -29,6 +29,30 @@ class DecodedTexture:
     is_normal_map: bool = False
     source_path: str = ""
     reconstruct_normals: bool = True
+    # The .wtex header's DXT5nm mark (X in alpha, Y in green); None for .htex and bare DDS.
+    dxt5nm: Optional[bool] = None
+
+
+# Header word 4, bits 24-26: the texture's storage format; 3 is DXT5nm. Over all 6,517 game normal
+# maps this matches the texels exactly (R = B = 0 with X in alpha, or else RGB with Z in blue).
+_WTEX_FORMAT_SHIFT = 24
+_WTEX_FORMAT_MASK = 0x7
+_WTEX_FORMAT_DXT5NM = 3
+
+
+def wtex_header_dxt5nm(raw: bytes) -> Optional[bool]:
+    """Whether a ``.wtex`` buffer is marked DXT5nm; None if it has no ``.wtex`` header.
+
+    The engine sets a ``TextureNormalDXT5nm`` op's ``IsDXT5nm`` input from this mark: every material
+    stores 1 there, also for the RGB normal maps (e.g. ``Common_FlatNormal_N``) it is used with.
+    """
+    if len(raw) < 20 or raw[:2] == b"Hx" or raw[:4] == b"DDS ":
+        return None
+    (hdr_sz,) = struct.unpack_from("<I", raw, 0)
+    if hdr_sz < 20 or hdr_sz >= len(raw):
+        return None
+    (word4,) = struct.unpack_from("<I", raw, 16)
+    return ((word4 >> _WTEX_FORMAT_SHIFT) & _WTEX_FORMAT_MASK) == _WTEX_FORMAT_DXT5NM
 
 
 def _reconstruct_normal_z(rgba: np.ndarray) -> np.ndarray:
@@ -138,6 +162,7 @@ def decode_texture_bytes(
         is_normal_map=is_norm,
         source_path=source_path,
         reconstruct_normals=reconstruct_normals,
+        dxt5nm=wtex_header_dxt5nm(raw),
     )
     if decode_pixels:
         ensure_texture_pixels(tex)

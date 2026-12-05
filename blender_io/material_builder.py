@@ -9,13 +9,13 @@ from typing import Dict, Optional, Sequence, Tuple
 from ..core.hogg import StoVfs
 from ..core.material_db import MaterialGraph
 from ..core.materials import MaterialTextureSet, StoMaterialResolver
-from .shader_graph_builder import build_graph_material
+from .shader_graph_builder import NORMAL_FLIP_GREEN, build_graph_material
 from .texture_loader import load_vfs_environment, load_vfs_texture
 
 _LOG = logging.getLogger(__name__)
 
 
-_STO_MATERIAL_VERSION = 13
+_STO_MATERIAL_VERSION = 14
 
 
 def _srgb_u8_to_linear_rgba(rgba_u8: Tuple[int, int, int, int]) -> Tuple[float, float, float, float]:
@@ -223,12 +223,14 @@ def build_blender_material(
     skin_color: Optional[Tuple[int, int, int, int]] = None,
     graph: Optional[MaterialGraph] = None,
     prefer_htex: bool = True,
+    refraction: bool = False,
 ):
     """Create a Blender 5.2 material for an STO material.
 
     With ``graph`` (the game's shader template, see ``core/material_db.py``) the node tree follows
     the template's ops and the material's own values. Otherwise a Principled BSDF is wired from the
-    resolved texture channels.
+    resolved texture channels. ``refraction`` (graph only): see-through surfaces that read the
+    screen colour use a Refraction BSDF, dithered, instead of blended transparency.
     """
     import bpy
 
@@ -246,6 +248,7 @@ def build_blender_material(
         effective_name = base_name
 
     mode = "graph" if graph is not None else "channels"
+    refraction = bool(refraction and graph is not None)
     if reuse_existing:
         existing = bpy.data.materials.get(effective_name)
         if (
@@ -253,6 +256,7 @@ def build_blender_material(
             and existing.get("sto_material_built")
             and existing.get("sto_material_version") == _STO_MATERIAL_VERSION
             and existing.get("sto_material_mode", "channels") == mode
+            and bool(existing.get("sto_refraction_option", False)) == refraction
         ):
             return existing
 
@@ -262,12 +266,14 @@ def build_blender_material(
     mat["sto_material_version"] = _STO_MATERIAL_VERSION
     mat["sto_raw_mat_name"] = mat_name
     mat["sto_material_mode"] = mode
+    mat["sto_refraction_option"] = refraction
 
     if graph is not None and vfs is not None:
         if _build_from_graph(
             bpy, mat, graph, vfs,
             pack_textures=pack_textures, crunch_exe=crunch_exe, tex_cache=tex_cache,
             tint_colors=tint_colors, skin_color=skin_color, prefer_htex=prefer_htex,
+            refraction=refraction,
         ):
             return mat
         mat["sto_material_mode"] = "channels"
@@ -496,7 +502,17 @@ def build_blender_material(
         nmap = nodes.new("ShaderNodeNormalMap")
         nmap.space = "TANGENT"
         nmap.location = (-220, -40)
-        links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+        n_col = tex_n.outputs["Color"]
+        if NORMAL_FLIP_GREEN:  # game normal maps are DirectX style (see shader_graph_builder)
+            flip = nodes.new("ShaderNodeVectorMath")
+            flip.operation = "MULTIPLY_ADD"
+            flip.label = "flip green"
+            flip.location = (-400, -40)
+            flip.inputs[1].default_value = (1.0, -1.0, 1.0)
+            flip.inputs[2].default_value = (0.0, 1.0, 0.0)
+            links.new(n_col, flip.inputs[0])
+            n_col = flip.outputs[0]
+        links.new(n_col, nmap.inputs["Color"])
         links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 
     # 6. Glow / Luminescence (_L / _G / _I, or authored non-zero _E.Green) -> Emission
@@ -549,6 +565,7 @@ def _build_from_graph(
     tint_colors: Optional[Sequence[Tuple[int, int, int, int]]],
     skin_color: Optional[Tuple[int, int, int, int]],
     prefer_htex: bool,
+    refraction: bool = False,
 ) -> bool:
     """Fill ``mat`` from the game's shader graph. False (material left empty) if that fails."""
 
@@ -596,7 +613,9 @@ def _build_from_graph(
     except Exception:  # noqa: BLE001
         fps = 30.0
     try:
-        approx = build_graph_material(mat, graph, load_image=load_image, tint_colors=colors, fps=fps, load_env=load_env)
+        approx = build_graph_material(
+            mat, graph, load_image=load_image, tint_colors=colors, fps=fps, load_env=load_env, refraction=refraction
+        )
     except Exception as exc:  # noqa: BLE001 - fall back to the channel builder
         _LOG.warning("Shader graph of %s (%s) could not be built: %s", graph.material, graph.template, exc)
         mat.node_tree.nodes.clear()
@@ -650,5 +669,6 @@ def resolve_and_build_materials(
             skin_color=skin_color,
             graph=graph,
             prefer_htex=prefer_htex,
+            refraction=bool(getattr(resolver, "use_refraction", False)),
         )
     return out

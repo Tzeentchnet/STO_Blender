@@ -31,8 +31,12 @@ _LOG = logging.getLogger(__name__)
 
 UV_LAYER_NAMES = ("UVMap", "UVMap_2")
 VERTEX_COLOR_NAME = "Color"
-# Game tangent space vs. Blender's (bitangent = cross(N, T) along +V in Blender's flipped UVs).
-NORMAL_FLIP_GREEN = False
+# The meshes' stored binormals run along +V of the game's UVs (``dP/dv``, down the image; measured
+# on retail .mset files), so along -V of Blender's flipped UVs: game binormal = -cross(N, T) on
+# unmirrored UVs. The normal maps agree: their green is the slope down the image (DirectX style).
+GAME_BINORMAL_SIGN = -1.0
+# Blender's Normal Map node takes green along its bitangent (+V, up the image): flip it.
+NORMAL_FLIP_GREEN = True
 GAMMA = 2.2
 
 _VEC_FOLD = {
@@ -212,6 +216,8 @@ class GraphTranslator:
         self._uv: Dict[int, Val] = {}
         self._time: Optional[Val] = None
         self._color0: Optional[Val] = None
+        self._screen_uv: Optional[Val] = None
+        self._uv_projection = None
         self._img_nodes: Dict[Tuple[int, int], object] = {}
 
     # -- node primitives -------------------------------------------------------------------------
@@ -374,6 +380,39 @@ class GraphTranslator:
             self._uv[index] = v
         return v
 
+    def screen_uv(self) -> Val:
+        """``getVPosNormalized``: the pixel's 0..1 screen position, origin at the top left.
+
+        Blender's Window coordinates have their origin at the bottom left: game = ``(x, 1 - y)``.
+        A texture sampled there reads Window itself (``sample`` flips V back), so it rides along as
+        ``native_uv``.
+        """
+        if self._screen_uv is None:
+            window = self._new("ShaderNodeTexCoord", "ScreenTexCoord").outputs["Window"]
+            self._screen_uv = Val(
+                lambda: self.vec("MULTIPLY_ADD", window, (1.0, -1.0, 0.0), (0.0, 1.0, 1.0)), 1.0, window
+            )
+        return self._screen_uv
+
+    def uv_projection(self):
+        """``calcUVProjection(tangent, binormal, view)`` = ``(-T·V, -B·V)``; V points at the camera.
+
+        T is the UV map's tangent and B the game binormal (``GAME_BINORMAL_SIGN · cross(N, T)``).
+        Blender gives no bitangent sign, so on mirrored UV islands the V offset comes out reversed.
+        """
+        if self._uv_projection is None:
+            geo = self._new("ShaderNodeNewGeometry")
+            tan = self._new("ShaderNodeTangent", "Tangent (TexCoord0)")
+            tan.direction_type = "UV_MAP"
+            tan.uv_map = UV_LAYER_NAMES[0]
+            n, view, tg = geo.outputs["Normal"], geo.outputs["Incoming"], tan.outputs["Tangent"]
+            bitangent = self.vec("CROSS_PRODUCT", n, tg)
+            self._uv_projection = (
+                self.flt("MULTIPLY", self.dot3(tg, view), -1.0),
+                self.flt("MULTIPLY", self.dot3(bitangent, view), -GAME_BINORMAL_SIGN),
+            )
+        return self._uv_projection
+
     def time(self) -> Val:
         """Seconds, driven by the scene frame (the game's looping global timer)."""
         if self._time is None:
@@ -495,6 +534,14 @@ class GraphTranslator:
                 if kind.startswith("texture") and "sampler" not in kind and "isdxt5nm" not in kind:
                     return key
         return "texture"
+
+    def texture_dxt5nm(self, op: GraphOp) -> Optional[bool]:
+        """The DXT5nm mark of the op's texture (``sto_dxt5nm`` on its image), None if unknown."""
+        tex_name = op.texture(self._texture_input_name(op))
+        img = self.load_image(tex_name) if tex_name else None
+        if img is None or "sto_dxt5nm" not in img:
+            return None
+        return bool(img["sto_dxt5nm"])
 
     def sample(self, op: GraphOp, tc: Val, *, normal: bool = False) -> Val:
         """``sampleTex`` of the op's texture at game UV ``tc``: ``Val(rgb, a)`` of raw texels."""
@@ -808,8 +855,9 @@ def _clamp(t, op, out):
     return t.v_clamp01(t.inp(op, "A"))
 
 
-@_op("power")
+@_op("power", "exponent")
 def _power(t, op, out):
+    """``pow(Base, Exponent)``; Exponent has the same inputs and a float1 result."""
     b, e = t.inp(op, "Base"), t.inp(op, "Exponent")
     return Val(
         lambda: t.combine(*(t.flt("POWER", t.comp(b, i), t.comp(e, i)) for i in range(3))),
@@ -848,6 +896,13 @@ def _comparison(t, op, out):
 def _dot(t, op, out):
     a, b = t.inp(op, "A"), t.inp(op, "B")
     return t.v_scalar(t.flt("MULTIPLY_ADD", a.w(), b.w(), t.dot3(a.xyz(), b.xyz())))
+
+
+@_op("distance")
+def _distance(t, op, out):
+    """HLSL ``distance(A, B)`` over all four channels: ``sqrt(dot(A - B, A - B))``."""
+    d = t.v_bin("SUBTRACT", t.inp(op, "A"), t.inp(op, "B"))
+    return t.v_scalar(t.flt("SQRT", t.flt("MULTIPLY_ADD", d.w(), d.w(), t.dot3(d.xyz(), d.xyz()))))
 
 
 @_op("normalize")
@@ -918,7 +973,7 @@ def _vector(t, op, out):
     return Val(v.xyz, 0.0)
 
 
-@_op("slider", "slider255")
+@_op("slider", "slider255", "slider-1")
 def _slider(t, op, out):
     return t.inp(op, "A", 1)
 
@@ -986,6 +1041,36 @@ def _textureoffset(t, op, out):
     if _is_const(x) and _is_const(y) and float(x) == 0.0 and float(y) == 0.0:
         return tc
     return Val(lambda: t.vec("ADD", tc.xyz(), t.combine(x, y, 0.0)), 0.0)
+
+
+@_op("texuniformscale")
+def _texuniformscale(t, op, out):
+    """``Result.xy = TexCoord.xy * Scale``, ``Result.zw = 0``."""
+    tc = t.inp(op, "TexCoord")
+    s = t.comp(t.inp(op, "Scale", 1), 0)
+    if _is_const(s) and float(s) == 1.0:
+        return tc
+    return Val(lambda: t.vec("MULTIPLY", tc.xyz(), t.combine(s, s, 0.0)), 0.0)
+
+
+@_op("textureprojection")
+def _textureprojection(t, op, out):
+    """``TexCoord + (calcUVProjection(T, B, view) * Depth, 0, 0)``: UVs pushed back behind the surface.
+
+    The Normal input is not read by the game's code (it projects on the vertex tangent basis).
+    """
+    tc = t.inp(op, "TexCoord")
+    depth = t.comp(t.inp(op, "Depth", 1), 0)
+    if _is_const(depth) and float(depth) == 0.0:
+        return tc
+    pu, pv = t.uv_projection()
+    off = t.combine(t.flt("MULTIPLY", pu, depth), t.flt("MULTIPLY", pv, depth), 0.0)
+    return Val(lambda: t.vec("ADD", tc.xyz(), off), tc.w)
+
+
+@_op("screentexcoord")
+def _screentexcoord(t, op, out):
+    return t.screen_uv()
 
 
 @_op("texscaleoffset")
@@ -1093,7 +1178,9 @@ def _texturenormal(t, op, out):
         y = t.flt("MULTIPLY_ADD", t.comp(s, 1), 2.0, -1.0)
         return Val(lambda: t.reconstruct_z(x, y), 1.0)
     if op.op_type.startswith("texturenormaldxt5nm"):
-        is_nm = t.comp(t.inp(op, "IsDXT5nm", 1), 0)
+        # The engine fills IsDXT5nm from the texture; materials store 1 even for RGB normal maps.
+        marked = t.texture_dxt5nm(op)
+        is_nm = (1.0 if marked else 0.0) if marked is not None else t.comp(t.inp(op, "IsDXT5nm", 1), 0)
         expanded = t.range_expand(s)
         x = t.flt("MULTIPLY_ADD", s.w(), 2.0, -1.0)  # dxt5nmExpand: xy = rangeExpand2(v.wy)
         y = t.flt("MULTIPLY_ADD", t.comp(s, 1), 2.0, -1.0)
@@ -1243,15 +1330,33 @@ def _sphericalcoordsvs(t, op, out):
     return Val(tc, 0.0)
 
 
-# Screen-space / depth / camera ops have no Blender equivalent: neutral values.
-@_op("depthfadeweight", "depthfade", "alphaplanefade", "waterdepthfade")
-def _depthfade(t, op, out):
+# Screen-space / depth / camera ops have no Blender equivalent: neutral values. Depth fades take
+# the scene behind as far away (a full fade, weight 1), the usual case for ships and props in space.
+@_op("depthfadeweight", "alphaplanefade")
+def _depthfade_weight(t, op, out):
     return Val.splat(1.0)
+
+
+@_op("depthfade", "depthfadelog", "waterdepthfade")
+def _depthfade(t, op, out):
+    """``lerp(ForegroundColor, BackgroundColor, weight)`` at full depth: BackgroundColor.
+
+    DepthFadeLog's weight ``saturate((Bias + log(depth / FadeEnd)) / Bias)`` is also 1 there.
+    """
+    bg = t.inp(op, "BackgroundColor")
+    if op.op_type in ("depthfade", "depthfadelog"):
+        return bg
+    return t.v_lerp(t.inp(op, "ForegroundColor"), bg, t.v_scalar(t.comp(t.inp(op, "Scale", 1), 0)))
 
 
 # Ops that read the colour behind the surface. They return the translator's ``screen_value``; the
 # material is built at 0 and the difference to 1 becomes transparency (``_add_screen_transparency``).
-SCREEN_COLOR_OPS = ("refract", "refractandfade", "screencolor", "screencolorblurred")
+SCREEN_COLOR_OPS = ("refract", "refractandfade", "screencolor", "screencolor_texcoord", "screencolorblurred")
+
+# Index of refraction of the Refraction BSDF used for screen-colour surfaces when refraction is on.
+# Close to 1: the game shifts the screen lookup by a small normal-driven offset, not a real lens.
+REFRACTION_IOR = 1.08
+REFRACTION_ROUGHNESS = 0.03
 
 
 @_op(*SCREEN_COLOR_OPS)
@@ -1273,13 +1378,17 @@ def _cameradist(t, op, out):
 # ---------------------------------------------------------------------------------------------
 
 
-def _add_screen_transparency(mat, graph: MaterialGraph, tr: GraphTranslator, out_node, **kwargs) -> None:
+def _add_screen_transparency(
+    mat, graph: MaterialGraph, tr: GraphTranslator, out_node, *, refraction: bool = False, **kwargs
+) -> None:
     """See-through surfaces: the part of the output that is the colour behind the surface.
 
     Screen-colour ops (refraction, water) show what is behind the surface, mostly as unlit colour on
     an opaque surface. The outputs are in practice linear in that colour (``A + B * screen``): ``tr``
     built them with screen = 0 (``A``), and a second pass with screen = 1 gives ``A + B``. ``B``
-    becomes a Transparent BSDF added to the surface. The refraction offset is not reproduced.
+    becomes a Transparent BSDF added to the surface, or with ``refraction`` a Refraction BSDF
+    (``REFRACTION_IOR``) that shifts what is behind by the facets, like the game's screen offset.
+    The Refraction BSDF needs a dithered material and EEVEE ray tracing on the scene.
     """
     if graph.additive or graph.output_op is None:
         return
@@ -1306,15 +1415,29 @@ def _add_screen_transparency(mat, graph: MaterialGraph, tr: GraphTranslator, out
     if not links:
         return
     surface = links[0].from_socket
-    transp = tr._new("ShaderNodeBsdfTransparent", "colour behind the surface")
+    if refraction:
+        transp = tr._new("ShaderNodeBsdfRefraction", "colour behind the surface (refracted)")
+        transp.inputs["IOR"].default_value = REFRACTION_IOR
+        transp.inputs["Roughness"].default_value = REFRACTION_ROUGHNESS
+    else:
+        transp = tr._new("ShaderNodeBsdfTransparent", "colour behind the surface")
     tr._set(transp.inputs["Color"], col)
     add = tr._new("ShaderNodeAddShader")
     tr._link(surface, add.inputs[0])
     tr._link(transp.outputs[0], add.inputs[1])
     tr._link(add.outputs[0], out_node.inputs["Surface"])
     mat["sto_screen_transparency"] = True
-    # The game draws these after the opaque scene (they read the screen): blended, not dithered.
-    tr._set_render_method(blended=True)
+    if refraction:
+        # EEVEE's ray-traced refraction works only on dithered materials.
+        mat["sto_screen_refraction"] = True
+        tr._set_render_method(blended=False)
+        if hasattr(mat, "use_raytrace_refraction"):
+            mat.use_raytrace_refraction = True
+        if hasattr(mat, "thickness_mode"):
+            mat.thickness_mode = "SLAB"  # thin shells, not solid volumes
+    else:
+        # The game draws these after the opaque scene (they read the screen): blended, not dithered.
+        tr._set_render_method(blended=True)
 
 
 def _layout(nodes, out_node) -> None:
@@ -1346,11 +1469,23 @@ def build_graph_material(
     tint_colors: Optional[Sequence[Tuple[float, float, float, float]]] = None,
     fps: float = 30.0,
     load_env: Optional[Callable[[str], Optional[Tuple[object, str]]]] = None,
+    refraction: bool = False,
 ) -> List[str]:
-    """Fill ``mat`` (a fresh node material) from ``graph``. Returns op types that were approximated."""
+    """Fill ``mat`` (a fresh node material) from ``graph``. Returns op types that were approximated.
+
+    ``refraction``: see-through (screen-colour) surfaces use a Refraction BSDF, not a Transparent one.
+    """
     nt = mat.node_tree
     nodes = nt.nodes
     nodes.clear()
+    # A rebuild must not keep the refraction state of an earlier build.
+    for key in ("sto_screen_transparency", "sto_screen_refraction"):
+        if key in mat:
+            del mat[key]
+    if hasattr(mat, "use_raytrace_refraction"):
+        mat.use_raytrace_refraction = False
+    if hasattr(mat, "thickness_mode"):
+        mat.thickness_mode = "SPHERE"
     out_node = nodes.new("ShaderNodeOutputMaterial")
     bsdf = nodes.new("ShaderNodeBsdfPrincipled")
     nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
@@ -1358,7 +1493,10 @@ def build_graph_material(
 
     tr = GraphTranslator(mat, graph, load_image=load_image, tint_colors=tint_colors, fps=fps, load_env=load_env)
     tr.build_output(bsdf, out_node)
-    _add_screen_transparency(mat, graph, tr, out_node, load_image=load_image, tint_colors=tint_colors, fps=fps, load_env=load_env)
+    _add_screen_transparency(
+        mat, graph, tr, out_node, refraction=refraction,
+        load_image=load_image, tint_colors=tint_colors, fps=fps, load_env=load_env,
+    )
 
     # Drop nodes that ended up unused (e.g. a cached separate whose consumer was folded away).
     used = {out_node.name}

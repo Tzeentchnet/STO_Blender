@@ -20,7 +20,13 @@ import numpy as np
 
 from ..core.dds import cube_to_equirect, decode_dds_cube_faces
 from ..core.hogg import StoVfs
-from ..core.wtex import DecodedTexture, decode_texture_bytes, ensure_texture_pixels, set_texture_pixels
+from ..core.wtex import (
+    DecodedTexture,
+    decode_texture_bytes,
+    ensure_texture_pixels,
+    set_texture_pixels,
+    wtex_header_dxt5nm,
+)
 
 
 _STO_IMAGE_VERSION = 4
@@ -161,6 +167,17 @@ def create_blender_image(
     return img
 
 
+def _sibling_wtex_dxt5nm(vfs: StoVfs, stem: str) -> Optional[bool]:
+    """The DXT5nm mark of the ``.wtex`` an ``.htex`` upgrades (an ``.htex`` has no header)."""
+    wtex_path = vfs.resolve_texture_path(stem, prefer_htex=False)
+    if not wtex_path or not wtex_path.lower().endswith(".wtex"):
+        return None
+    try:
+        return wtex_header_dxt5nm(vfs.read_bytes(wtex_path))
+    except Exception:  # noqa: BLE001 - unreadable sibling: the material's own value is used
+        return None
+
+
 def load_vfs_texture(
     vfs: StoVfs,
     vfs_path: str,
@@ -197,6 +214,11 @@ def load_vfs_texture(
         use_alpha=use_alpha,
         pack_into_blend=pack_into_blend,
     )
+    dxt5nm = tex.dxt5nm
+    if dxt5nm is None and vfs_path.lower().endswith(".htex"):
+        dxt5nm = _sibling_wtex_dxt5nm(vfs, stem)
+    if dxt5nm is not None:
+        img["sto_dxt5nm"] = dxt5nm
     if session_cache is not None:
         session_cache[key] = img
     return img
