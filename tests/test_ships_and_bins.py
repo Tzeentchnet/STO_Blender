@@ -467,3 +467,41 @@ def classify(mset_path: str) -> str:
     from STO_Blender.core.ships import _classify_material_bucket
 
     return _classify_material_bucket("", "", mset_path)
+
+
+def test_kit_part_model_filter(monkeypatch):
+    import sys
+    import types
+
+    for name in ("bpy", "mathutils", "bpy_extras", "bpy_extras.anim_utils"):
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    from STO_Blender.blender_io.ship_assembler import _filter_mset_models
+    from STO_Blender.core.mset import MsetModel
+
+    def names(model_names, **kw):
+        return [m.name for m in _filter_mset_models([MsetModel(name=n) for n in model_names], **kw)]
+
+    # Geo_Ship_Rmn_Rica1_Probedoor_Type1 carries copies of the hull and saucer next to its door: the kit leaves
+    # those to the parts that own them, so the ship is not imported twice.
+    probedoor = [
+        "Geo_Ship_Rmn_RICa1_Hull_Type1",
+        "Geo_Ship_Rmn_RICa1_Hull_Type1_HIDDEN",
+        "Geo_Ship_Rmn_RICa1_Probedoor_Type1",
+        "Geo_Ship_Rmn_RICa1_saucer_Type1",
+    ]
+    owned_elsewhere = {"geo_ship_rmn_rica1_hull_type1", "geo_ship_rmn_rica1_saucer_type1"}
+    assert names(probedoor, exclude_model_names=owned_elsewhere) == ["Geo_Ship_Rmn_RICa1_Probedoor_Type1"]
+    # Pieces no other part owns stay (the Lukari turret's gun lives in its hull's .mset).
+    turret = ["Geo_Ship_Lukari_Turret_Tactical_Hull_Type_01", "GEO_Ship_Lukari_Turret_Tactical_Gun_Type_01"]
+    assert names(turret, exclude_model_names={"geo_ship_other_hull"}) == turret
+    # Zero-padded LODs, hidden copies and collision meshes are never drawn.
+    nacelle = [
+        "Geo_Ship_Rmn_RICa1_Hull_Type1_HIDDEN_0",
+        "Geo_Ship_Rmn_RICa1_NacelleR_Type1",
+        "Geo_Ship_Rmn_RICa1_NacelleR_Type1_L002",
+        "Geo_Ship_Rmn_RICa1_NacelleR_Type1_L1",
+        "Geo_Ship_Orn_Op1_Hull_Type2_L2_",
+        "Geo_Ship_Fed_FD5_Hull_Type1_COLL",
+    ]
+    assert names(nacelle) == ["Geo_Ship_Rmn_RICa1_NacelleR_Type1"]

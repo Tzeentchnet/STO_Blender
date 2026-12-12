@@ -339,6 +339,11 @@ def parse_mset_bytes(data: bytes, *, convert_coords: bool = True, max_lod: Optio
     return MsetFile(version=version, crc=crc, models=models, dependencies=deps)
 
 
+def read_mset_model_names(data: bytes) -> List[str]:
+    """Return the names of an .mset's models, read from its header without decoding any geometry."""
+    return [m.name for m in parse_mset_bytes(data, convert_coords=False, max_lod=-1).models]
+
+
 def parse_mset_file(filepath: str | Path, **kwargs: object) -> MsetFile:
     with open(filepath, "rb") as f:
         return parse_mset_bytes(f.read(), **kwargs)  # type: ignore[arg-type]

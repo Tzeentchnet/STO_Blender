@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from ..core.hogg import StoVfs
 from ..core.materials import StoMaterialResolver
 from ..core.modelheaders import StoModelHeaders
-from ..core.mset import MsetFile, MsetModel, parse_mset_bytes
+from ..core.mset import MsetFile, MsetModel, parse_mset_bytes, read_mset_model_names
 from ..core.ships import (
     RetailShipEntry,
     StoShipCatalog,
@@ -29,7 +29,10 @@ from .material_builder import resolve_and_build_materials
 from .mesh_builder import create_mesh_object
 from .ship_skins import PART_STYLE_KEY, record_kit_skins, tag_part_object
 
-_SUB_LOD_SUFFIX_RE = re.compile(r"_l[1-4]$", re.IGNORECASE)
+# Sub-LOD models end in _L1.._L4, sometimes zero-padded or with a stray underscore (_L002, _L2_).
+_SUB_LOD_SUFFIX_RE = re.compile(r"_l0*[1-4]_?$", re.IGNORECASE)
+# Models never drawn in game: hidden copies (_HIDDEN, _HIDDEN_0) and collision meshes (_COLL, _L2_COLL).
+_UNDRAWN_SUFFIX_RE = re.compile(r"(_hidden(_\d+)?|_coll)$", re.IGNORECASE)
 _SLOT_TOKEN_RE = re.compile(
     r"_(saucer[a-z]*winpods|hullwinpods|missionpodwinpods|saucer[a-z]*|hull|nacelle[a-z]*|stanchion[a-z]*|missionpod|pylon[a-z]*|winpods|bridge|neck|deflector)",
     re.IGNORECASE,
@@ -43,7 +46,10 @@ def _filter_mset_models(
     target_model_name: Optional[str] = None,
     skip_hidden: bool = True,
     skip_sub_lods: bool = True,
+    exclude_model_names: Optional[Set[str]] = None,
 ) -> List[MsetModel]:
+    if exclude_model_names:
+        models = [m for m in models if m.name.strip().lower() not in exclude_model_names]
     if not models:
         return []
 
@@ -55,7 +61,7 @@ def _filter_mset_models(
 
     filtered = list(models)
     if skip_hidden:
-        non_hidden = [m for m in filtered if not m.name.lower().endswith("_hidden")]
+        non_hidden = [m for m in filtered if not _UNDRAWN_SUFFIX_RE.search(m.name.strip())]
         if non_hidden:
             filtered = non_hidden
 
@@ -126,8 +132,12 @@ def import_mset_from_vfs(
     preferred_ctexs: Sequence[str] = (),
     tint_colors: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     skin_color: Optional[Tuple[int, int, int, int]] = None,
+    exclude_model_names: Optional[Set[str]] = None,
 ) -> List[object]:
-    """Import an .mset from StoVfs into Blender objects."""
+    """Import an .mset from StoVfs into Blender objects.
+
+    `exclude_model_names` (lowercase) are skipped: a kit part's copies of models another part imports.
+    """
     raw = vfs.read_bytes(vfs_path)
     mset: MsetFile = parse_mset_bytes(raw, convert_coords=True, max_lod=lod_index)
     model_stem = os.path.basename(vfs_path).rsplit(".", 1)[0]
@@ -140,6 +150,7 @@ def import_mset_from_vfs(
         target_model_name=target_model_name,
         skip_hidden=skip_hidden,
         skip_sub_lods=skip_sub_lods,
+        exclude_model_names=exclude_model_names,
     )
 
     created: List[object] = []
@@ -480,6 +491,25 @@ def assemble_ship_kit(
     tex_cache: Dict[object, object] = {}
     all_objs: List[object] = []
 
+    # A part's .mset can carry copies of other parts: Geo_Ship_Rmn_Rica1_Probedoor_Type1 holds the hull,
+    # nacelles and saucer next to its 36-vertex door, and imported whole they doubled the ship. A model that
+    # another part of the kit owns (its Costumegeometry model, found in its own .mset) is left to that part.
+    # Parts with no Costumegeometry record keep every model: bundles among them become the hidden Prebuilt slot.
+    part_own_model: Dict[str, str] = {}
+    for part_path in parts:
+        stem = os.path.basename(part_path).rsplit(".", 1)[0]
+        cgeo = resolver._find_cgeo(stem, stem)
+        if cgeo is None or not cgeo.model_name:
+            continue
+        own = cgeo.model_name.strip().lower()
+        try:
+            names = {n.strip().lower() for n in read_mset_model_names(vfs.read_bytes(part_path))}
+        except Exception:
+            continue
+        if own in names:
+            part_own_model[part_path] = own
+    owned_models = set(part_own_model.values())
+
     def _slot_collection(slot_name: str):
         sub_col = slot_cols.get(slot_name)
         if sub_col is None:
@@ -517,6 +547,7 @@ def assemble_ship_kit(
             crunch_exe=crunch_exe,
             tex_cache=tex_cache,
             skip_hidden=True,
+            exclude_model_names=(owned_models - {part_own_model.get(part_path)}) if cgeo is not None else None,
             model_headers=model_headers,
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",
