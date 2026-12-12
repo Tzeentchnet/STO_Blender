@@ -421,10 +421,94 @@ def test_ship_kit_skins_offer_presets_and_tailor_materials():
         # Recorded on the kit collection as compact JSON: each part path and distinct style once.
         data = json.loads(encode_kit_skins(fc1_skins))
         assert len(data["skins"]) == len(fc1_skins)
-        assert len(data["parts"]) == len({p for s in fc1_skins for p in s.styles})
+        assert len(data["parts"]) == len({p for s in fc1_skins for p in (*s.styles, *(s.parts or ()))})
         assert all(len(s["map"]) == len(data["parts"]) for s in data["skins"])
     finally:
         vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_ship_kit_presets_are_configurations():
+    from STO_Blender.blender_io.ship_skins import encode_kit_skins
+
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        res = StoMaterialResolver(vfs)
+        cat = StoShipCatalog(vfs, res)
+        cat.ensure_loaded()
+
+        def stems(paths):
+            return {os.path.basename(p).rsplit(".", 1)[0].lower() for p in paths}
+
+        # Aetherian Dreadnought: its Missionpod slot also holds the Nirvana's and the station's pods, and the
+        # Nirvana's sorts first. The Harmony preset wears the Dreadnought's own.
+        aetd1 = cat.get_ship_kit("ship_aetd1")
+        skins = cat.resolve_kit_skins(aetd1)
+        assert skins[0].skin_id == "preset:Ship_Aet_Aetd1_Type1"
+        worn = stems(skins[0].parts)
+        assert "geo_ship_aet_aetd1_missionpod_type1" in worn
+        assert not worn & {"geo_ship_aet_aetb1_missionpod_type1", "geo_ship_aet_aetsb1_missionpod_type1"}
+        assert skins[0].parts == cat.resolve_kit_preset_parts(aetd1)
+        assert skins[0].parts <= {p.lower() for p in aetd1.mset_paths}
+        # Hull-material skins leave the parts shown as they are.
+        assert all(s.parts is None for s in skins if s.skin_id.startswith("material:"))
+
+        # Fd7: Type1 and Type2 are two configurations; Type2 adds the nacelle grills and Bussard inners.
+        fd7 = cat.get_ship_kit("ship_fd7")
+        t1 = stems(cat.resolve_kit_preset_parts(fd7, "Ship_Fed_Fd7_Type1"))
+        t2 = stems(cat.resolve_kit_preset_parts(fd7, "Ship_Fed_Fd7_Type2"))
+        assert t1 and t2 and t1 != t2
+        assert not any("warpgrill" in s for s in t1) and any("warpgrill" in s for s in t2)
+
+        # Kazon Kd1 kit, Klingon Kd1a presets: the preset's hull and saucer are not the kit's, so it is no
+        # configuration and the kit keeps its first-part-per-slot look.
+        kd1 = cat.get_ship_kit("ship_kd1")
+        assert cat.resolve_kit_preset_parts(kd1) == frozenset()
+        assert all(s.parts is None for s in cat.resolve_kit_skins(kd1))
+
+        # Recorded as indices into the shared part list.
+        data = json.loads(encode_kit_skins(skins))
+        first = data["skins"][0]
+        assert {data["parts"][i] for i in first["show"]} == set(skins[0].parts)
+        assert all("show" not in s for s in data["skins"] if s["id"].startswith("material:"))
+    finally:
+        vfs.close()
+
+
+def test_preset_skin_switches_kit_parts(monkeypatch):
+    from STO_Blender.blender_io import ship_skins
+    from STO_Blender.core.ships import ShipKitSkin
+
+    class Obj(dict):
+        type = "MESH"
+
+        def __init__(self, path):
+            super().__init__({ship_skins.PART_MSET_KEY: path, ship_skins.PART_SLOTS_KEY: "[]"})
+            self.hide_viewport = self.hide_render = False
+
+    class Col(dict):
+        name = name_full = "STO_Kit_Test"
+
+        def __init__(self, objs):
+            super().__init__()
+            self.all_objects = objs
+
+    pod_a, pod_b, hull = (Obj(p) for p in ("Bin/A_Pod.Mset", "Bin/B_Pod.Mset", "Bin/Hull.Mset"))
+    col = Col([pod_a, pod_b, hull])
+    skins = [
+        ShipKitSkin("preset:A", "Preset: A", "", {}, frozenset({"bin/a_pod.mset", "bin/hull.mset"})),
+        ShipKitSkin("preset:B", "Preset: B", "", {}, frozenset({"bin/b_pod.mset", "bin/hull.mset"})),
+        ShipKitSkin("material:M", "M", "", {}),
+    ]
+    ship_skins.record_kit_skins(col, skins, "preset:A", prefer_htex=True, pack_textures=False)
+
+    assert ship_skins.apply_kit_skin(col, "preset:B", None, None) == 1
+    assert pod_a.hide_viewport and pod_a.hide_render and not pod_b.hide_viewport and not hull.hide_viewport
+    # A material skin keeps the configuration; the preset brings its own back.
+    assert ship_skins.apply_kit_skin(col, "material:M", None, None) == 0
+    assert pod_a.hide_viewport and not pod_b.hide_viewport
+    assert ship_skins.apply_kit_skin(col, "preset:A", None, None) == 2
+    assert not pod_a.hide_viewport and pod_b.hide_viewport and col[ship_skins.KIT_SKIN_ACTIVE_KEY] == "preset:A"
 
 
 
@@ -505,3 +589,161 @@ def test_kit_part_model_filter(monkeypatch):
         "Geo_Ship_Fed_FD5_Hull_Type1_COLL",
     ]
     assert names(nacelle) == ["Geo_Ship_Rmn_RICa1_NacelleR_Type1"]
+    # A model left to another part (or to an FX costume) takes its sub-LODs with it, or they stand in for it.
+    missionpod = [
+        "Geo_Ship_Aet_AetB1_Missionpod_Type1",
+        "Geo_Ship_Aet_AetB1_Missionpod_Type1_L1",
+        "Geo_Ship_Aet_AetB1_Missionpod_Type1_L2",
+    ]
+    assert names(missionpod, exclude_model_names={"geo_ship_aet_aetb1_missionpod_type1"}) == []
+
+
+def _fx_index(fx_records, skel_strings, chart_strings):
+    from STO_Blender.core.fx_costumes import StoFxCostumeIndex
+
+    class FakeFx:
+        def get_strings(self, name):
+            return [name, f"Dyn/Fx/{name}.Dfx"] + fx_records[name]
+
+        def get_record_bits(self, name):
+            return None
+
+    idx = StoFxCostumeIndex(vfs=None)
+    idx._loaded = True
+    idx._fx = FakeFx()
+    idx._fx_names = {n.lower(): n for n in fx_records}
+    idx._skel_strings = {k.lower(): v for k, v in skel_strings.items()}
+    idx._chart_strings = {k.lower(): v for k, v in chart_strings.items()}
+    return idx
+
+
+def test_fx_costume_attachments_and_chart_moves():
+    # Shapes of the Aetherian Dreadnought's records: a costume FX at a bone, or one that inherits its parent's.
+    fx = {
+        "Cfx_Spinners": ["Start", "C_Corner_Tl", "P_Top", "ParentFX"],
+        "C_Corner_Tl": ["Start", "P_Corner_Tl", "Fxspinnercornertl"],
+        "P_Corner_Tl": ["Start", "Ship_Triangles_Corner", "Spawnfx", "ParentFX"],
+        "P_Top": ["Start", "Ship_Triangles_Top", "Spawnfx", "Fxspinnertop"],
+        "P_Nowhere": ["Start", "Ship_Triangles_Top", "Spawnfx"],
+        "Cfx_Generic": ["Start", "P_Nowhere"],
+    }
+    skels = {"Ship_Aetd1_Skeleton": ["Ship_Aetd1_Skeleton", "Aetd1_Hull", "Cfx_Generic", "Cfx_Spinners", "Shipwidefx"]}
+    chart = {
+        "Core_Uberobject": [
+            "Core_Uberobject", "Core/Core_Uberobject", "Base", "Freeze", "Atherianmode", "Aetb1",
+            "Atherianmode, Stun", "Default",
+            "Default", "Core_Uberobject_Idle",
+            "Default", "Core_Uberobject_Stasis_Blob", "Freeze",
+            "Default", "Sto_Uberobject_Atherian_Ship_Idle", "Atherianmode",
+            "Default", "Sto_Uberobject_Aetb1_Ship_Idle", "Aetb1",
+            "Default", "Sto_Uberobject_Atherian_Ship_Disabled", "Atherianmode", "Stun",
+            "Uberobject_Deaths",
+        ]
+    }
+    idx = _fx_index(fx, skels, chart)
+    costumes = {"ship_triangles_corner": "Ship_Triangles_Corner", "ship_triangles_top": "Ship_Triangles_Top"}
+    got = idx.ship_attachments(
+        "Ship_Aetd1_Skeleton", ["Hull", "FxSpinnerCornerTl", "FxSpinnerTop"], lambda s: costumes.get(s.lower())
+    )
+    # Bones come back as the skeleton spells them; an FX with no bone up its chain spawns nothing.
+    assert [(a.costume_id, a.bone) for a in got] == [
+        ("Ship_Triangles_Corner", "FxSpinnerCornerTl"),
+        ("Ship_Triangles_Top", "FxSpinnerTop"),
+    ]
+    assert idx.ship_attachments("Ship_Other_Skeleton", ["Hull"], lambda s: costumes.get(s.lower())) == []
+    assert all(a.transforms == () for a in got)  # no keyframe placements in these records
+
+    # Placements chain down from the FX that names the bone; the FX above it do not carry into the bone.
+    from STO_Blender.core.fx_costumes import FxTransform
+
+    turn = FxTransform(orientation=(0.0, 0.7071, 0.0, 0.7071))
+    flip = FxTransform(position=(0.0, 0.0, -1.0), orientation=(1.0, 0.0, 0.0, 0.0))
+    idx2 = _fx_index(fx, skels, chart)
+    idx2._fx_transforms = {"cfx_spinners": FxTransform(scale=(2.0, 2.0, 2.0)), "c_corner_tl": turn, "p_corner_tl": flip}
+    got2 = idx2.ship_attachments(
+        "Ship_Aetd1_Skeleton", ["Hull", "FxSpinnerCornerTl", "FxSpinnerTop"], lambda s: costumes.get(s.lower())
+    )
+    assert {a.bone: a.transforms for a in got2} == {"FxSpinnerCornerTl": (turn, flip), "FxSpinnerTop": ()}
+
+    assert idx.pick_move("Core_Uberobject", ["Atherianmode"]) == "Sto_Uberobject_Atherian_Ship_Idle"
+    assert idx.pick_move("Core_Uberobject", ["Atherianmode", "Stun"]) == "Sto_Uberobject_Atherian_Ship_Disabled"
+    assert idx.pick_move("Core_Uberobject", ["Aetb1"]) == "Sto_Uberobject_Aetb1_Ship_Idle"
+    assert idx.pick_move("Core_Uberobject", []) == "Core_Uberobject_Idle"
+    # Trailing graph names are not bits of the last entry.
+    assert idx.chart_moves("Core_Uberobject")[-1] == (
+        "Sto_Uberobject_Atherian_Ship_Disabled",
+        frozenset({"atherianmode", "stun"}),
+    )
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_aetherian_fx_costumes():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        cat = StoShipCatalog(vfs, StoMaterialResolver(vfs))
+        cat.ensure_loaded()
+        kit = cat.get_ship_kit("ship_aetd1")
+        skel = cat.resolve_skeleton_path(kit.skeleton_name, fallback_code=kit.prefix)
+        bones = [b.name for b in parse_skel_bytes(vfs.read_bytes(skel)).bones]
+        fx = cat.resolve_fx_costumes(kit.skeleton_name, bones)
+        # Cfx_Ship_Aetherian_Costume_Spinners: three corner spinners, one on top, one below.
+        assert sorted((f.costume_id, f.bone) for f in fx) == [
+            ("Ship_Aet_Aetd1_Triangles_Corner", "Fxspinnerbottom"),
+            ("Ship_Aet_Aetd1_Triangles_Corner", "Fxspinnercornertf"),
+            ("Ship_Aet_Aetd1_Triangles_Corner", "Fxspinnercornertl"),
+            ("Ship_Aet_Aetd1_Triangles_Corner", "Fxspinnercornertr"),
+            ("Ship_Aet_Aetd1_Triangles_Top", "Fxspinnertop"),
+        ]
+        for f in fx:
+            assert f.skeleton_path.lower().endswith("core_uberobject/skel_uberobject.skel")
+            assert f.clip_path.lower().endswith("/sto_uberobject_atherian_ship_idle.atrk")
+            assert [p.bone for p in f.parts] == ["Core_Uberobject.Head"]
+
+        # Each spinner's FX keyframes place it: the bottom one upside down, the corners on their sides and turned
+        # to their corner, the top one turned onto the triangular opening. Upright, the clip drove them into the hull.
+        def rounded(f):
+            return [
+                (tuple(round(v, 3) for v in t.position), tuple(round(v, 3) for v in t.scale),
+                 tuple(round(v, 3) + 0.0 for v in t.orientation))
+                for t in f.transforms
+            ]
+
+        by_bone = {f.bone: f for f in fx}
+        assert rounded(by_bone["Fxspinnertop"]) == [((0, 0, 0), (1, 1, 1), (0, 0.259, 0, 0.966))]
+        assert rounded(by_bone["Fxspinnerbottom"]) == [((-0.7, 0, -0.75), (1, 1, 1), (-0.259, 0, -0.966, 0))]
+        assert rounded(by_bone["Fxspinnercornertl"]) == [((0, 0, -1), (0.9, 1, 1), (0, 0, -0.707, 0.707))]
+        assert rounded(by_bone["Fxspinnercornertr"]) == [
+            ((0, 0, 0), (1, 1, 1), (0, 0, 0.707, 0.707)),
+            ((-1, 0, -0.6), (1, 1, 1), (0, -0.5, 0, 0.866)),
+        ]
+        assert rounded(by_bone["Fxspinnercornertf"]) == [
+            ((0, 0, 0), (1, 1, 1), (-0.707, 0, 0, 0.707)),
+            ((0.75, 0, -0.65), (1, 1, 1), (0, 0.259, 0, 0.966)),
+        ]
+
+        # With them, every spinner's up (Cryptic +Y, where its clip moves it) points away from the ship's centre.
+        import numpy as np
+
+        def rotate(q, v):  # the stored quaternion is the conjugate, as skeleton rotations are
+            x, y, z, w = q
+            u = -np.array([x, y, z])
+            return v + 2 * np.cross(u, np.cross(u, v) + w * v)
+
+        sk = parse_skel_bytes(vfs.read_bytes(skel))
+        world = {}
+        for b in sk.bones:  # spinner bones are unrotated, as are their parents: positions add up
+            world[b.name] = np.array(b.local_pos) + (world[sk.bones[b.parent_index].name] if b.parent_index >= 0 else 0)
+        centre = np.mean([world[f.bone] for f in fx if f.bone != "Fxspinnertop"], axis=0)
+        for f in fx:
+            up = np.array([0.0, 1.0, 0.0])
+            for t in reversed(f.transforms):
+                up = rotate(t.orientation, up)
+            outward = world[f.bone] - centre
+            assert up @ outward / np.linalg.norm(outward) > 0.75, f.bone
+        # Ordinary ships spawn no costumes.
+        rica = cat.get_ship_kit("ship_rica1")
+        rica_skel = cat.resolve_skeleton_path(rica.skeleton_name, fallback_code=rica.prefix)
+        rica_bones = [b.name for b in parse_skel_bytes(vfs.read_bytes(rica_skel)).bones]
+        assert cat.resolve_fx_costumes(rica.skeleton_name, rica_bones) == []
+    finally:
+        vfs.close()

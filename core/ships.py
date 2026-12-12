@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-from .atrk import count_importable_animations_for_skeletons
+from .atrk import count_importable_animations_for_skeletons, find_animations_for_skeleton
 from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages, read_pstr
+from .fx_costumes import FxTransform, StoFxCostumeIndex
 from .hogg import StoVfs
 from .index_cache import restore_catalog_state, save_catalog_state
 from .materials import CostumeGeoRecord, StoMaterialResolver
@@ -33,6 +34,22 @@ class ShipPartSpec:
     part_kind: str  # "hull", "winpod", "decal"
     ctex_names: Tuple[str, ...] = ()
     colors: Optional[Tuple[Tuple[int, int, int, int], ...]] = None
+
+
+@dataclass(slots=True)
+class ShipFxCostume:
+    """A costume an FX of the ship's skeleton spawns on one of its bones (see `core/fx_costumes.py`).
+
+    It runs on its own skeleton (`skeleton_path`), which follows `bone`, and plays `clip_path` in a loop.
+    `transforms` place that skeleton relative to the bone: the FX keyframes down its chain, outermost first.
+    """
+
+    costume_id: str
+    bone: str
+    skeleton_path: str
+    parts: List[ShipPartSpec]
+    clip_path: Optional[str] = None
+    transforms: Tuple[FxTransform, ...] = ()
 
 
 @dataclass(slots=True)
@@ -70,12 +87,17 @@ class ShipKitSkin:
     `styles` maps a part's style key (a kit part's lowercase .mset path, a retail ship part's lowercase
     Costumegeometry name) to its material, Ctex choices and colours; a part with no entry takes its
     Costumegeometry default material.
+
+    `parts`, set on a kit's preset skins, holds the style keys of the kit parts the preset wears: the skin
+    shows those and hides the kit's other parts, so each preset is also a configuration (the Aetherian
+    Dreadnought's own mission pod rather than the Nirvana's). None leaves the parts shown as they are.
     """
 
     skin_id: str  # "preset:<costume id>" or "material:<material name>"
     label: str
     description: str
     styles: Dict[str, ShipPartSpec]
+    parts: Optional[FrozenSet[str]] = None
 
 
 def classify_ship_part_kind(cgeo_name: str, bone: str = "", mset_path: str = "") -> str:
@@ -181,6 +203,8 @@ class StoShipCatalog:
         self._mset_by_stem: Dict[str, str] = {}
         self._skel_by_stem: Dict[str, str] = {}
         self._skel_resolve_cache: Dict[Tuple[str, str], Optional[str]] = {}
+        self._fx_index: Optional[StoFxCostumeIndex] = None
+        self._costume_names: Optional[Dict[str, str]] = None  # lowercase -> Playercostume.Bin record name
         self._loaded = False
 
     def ensure_loaded(self) -> None:
@@ -188,7 +212,7 @@ class StoShipCatalog:
             return
         self._loaded = True
         self.resolver.ensure_loaded()
-        transient = ("_skel_resolve_cache", "_kit_by_key")
+        transient = ("_skel_resolve_cache", "_kit_by_key", "_fx_index", "_costume_names")
         if restore_catalog_state(self, "ships", transient=transient):
             self._load_player_costumes()
             self._index_kits()
@@ -640,6 +664,51 @@ class StoShipCatalog:
             )
         return parts
 
+    def resolve_fx_costumes(self, costume_skeleton: str, skel_bone_names: Sequence[str]) -> List[ShipFxCostume]:
+        """Costumes the FX of a ship's costume skeleton spawn on its bones, ready to import.
+
+        Empty for nearly every ship; the Aetherian ships wear their spinning, resizing pieces this way.
+        """
+        self.ensure_loaded()
+        if self._player_costumes is None or not costume_skeleton:
+            return []
+        if self._fx_index is None:
+            self._fx_index = StoFxCostumeIndex(self.vfs)
+        if self._costume_names is None:
+            self._costume_names = {n.lower(): n for n in self._player_costumes.all_names()}
+        names = self._costume_names
+        attachments = self._fx_index.ship_attachments(
+            costume_skeleton, skel_bone_names, lambda s: names.get(s.strip().lower())
+        )
+        out: List[ShipFxCostume] = []
+        records: Dict[str, object] = {}
+        for att in attachments:
+            if att.costume_id not in records:
+                records[att.costume_id] = decode_costume(self._player_costumes, att.costume_id)
+            record = records[att.costume_id]
+            if record is None or not record.skeleton:
+                continue
+            parts = self._parts_from_record(record)
+            skel_path = self.resolve_skeleton_path(record.skeleton)
+            if not parts or not skel_path:
+                continue
+            move = self._fx_index.pick_move(record.skeleton, record.anim_bits)
+            clip = self._find_clip(move, skel_path) if move else None
+            out.append(ShipFxCostume(att.costume_id, att.bone, skel_path, parts, clip, att.transforms))
+        return out
+
+    def _find_clip(self, move: str, skel_path: str) -> Optional[str]:
+        """The .atrk a chart move plays: the skeleton's clip of that name, else any clip of that name."""
+        low = move.strip().lower()
+
+        def stem(p: str) -> str:
+            return p.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+
+        for p in find_animations_for_skeleton(self.vfs, skel_path):
+            if stem(p) == low:
+                return p
+        return next((p for p in self.vfs.atrk_paths if stem(p) == low), None)
+
     def resolve_retail_ship_parts(
         self,
         entry: RetailShipEntry,
@@ -802,6 +871,26 @@ class StoShipCatalog:
         self.ensure_loaded()
         return self._styles_from_costume(self._kit_part_cgeos(kit), costume_id or kit.default_costume_id)
 
+    def resolve_kit_preset_parts(self, kit: ShipKitEntry, costume_id: str = "") -> FrozenSet[str]:
+        """Lowercase .mset paths of the kit parts a preset costume wears (its configuration).
+
+        `costume_id` defaults to the kit's default costume. Empty unless at least half of the costume's hull
+        parts (not window pods or decals) are the kit's: a kit keyed by a shared species code can carry
+        another faction's preset (the Kazon Kd1 kit and the Klingon Kd1a presets), which wears the kit's
+        window pods and decals but none of its hull.
+        """
+        self.ensure_loaded()
+        entry = self.get_retail_ship(costume_id or kit.default_costume_id)
+        if entry is None:
+            return frozenset()
+        specs, _ = self.resolve_retail_ship_parts(entry)
+        kit_paths = {mp.lower() for mp in kit.mset_paths}
+        worn = frozenset(low for spec in specs if (low := spec.mset_path.lower()) in kit_paths)
+        structure = [spec for spec in specs if spec.part_kind == "hull"] or specs
+        if 2 * sum(spec.mset_path.lower() in kit_paths for spec in structure) < len(structure):
+            return frozenset()
+        return worn
+
     def _species_preset_ids(self, species_id: str) -> List[str]:
         if not species_id:
             return []
@@ -884,18 +973,20 @@ class StoShipCatalog:
         """Every look the kit can take, the one it imports in first.
 
         First come the species' preset costumes, the default one leading, each styling the kit's parts as
-        `resolve_kit_part_styles` does; then the tailor's hull materials (`_material_skins`) on top of the
-        default preset. A kit with no preset leads with "Default", each part's own default material.
+        `resolve_kit_part_styles` does and showing the parts it wears (`resolve_kit_preset_parts`); then the
+        tailor's hull materials (`_material_skins`) on top of the default preset, which keep the parts shown.
+        A kit with no preset leads with "Default", each part's own default material.
         """
         self.ensure_loaded()
         parts = self._kit_part_cgeos(kit)
         preset_ids = [kit.default_costume_id] if kit.default_costume_id else []
         preset_ids += [c for c in self._species_preset_ids(kit.species_id) if c not in preset_ids]
-        skins = [
-            skin
-            for cid in preset_ids
-            if (skin := self._preset_skin(cid, self._styles_from_costume(parts, cid))) is not None
-        ]
+        skins: List[ShipKitSkin] = []
+        for cid in preset_ids:
+            skin = self._preset_skin(cid, self._styles_from_costume(parts, cid))
+            if skin is not None:
+                skin.parts = self.resolve_kit_preset_parts(kit, cid) or None
+                skins.append(skin)
         if not skins:  # no preset: the parts' own Costumegeometry defaults are the look to come back to
             skins.append(
                 ShipKitSkin(skin_id="default", label="Default", description="Each part's default material", styles={})

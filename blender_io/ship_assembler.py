@@ -6,20 +6,24 @@ import os
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from ..core.atrk import parse_atrk_bytes
 from ..core.hogg import StoVfs
 from ..core.materials import StoMaterialResolver
 from ..core.modelheaders import StoModelHeaders
 from ..core.mset import MsetFile, MsetModel, parse_mset_bytes, read_mset_model_names
 from ..core.ships import (
     RetailShipEntry,
+    ShipFxCostume,
     StoShipCatalog,
     _skel_path_priority,
     classify_ship_part_kind,
     is_ship_root_proxy,
 )
 from ..core.skel import apply_mountpoint_overrides, parse_skel_bytes
-from .anim_builder import import_animations_for_armature
+from .anim_builder import build_blender_action, import_animations_for_armature
 from .armature_builder import (
+    _cryptic_quat_to_blender,
+    _cryptic_vec3_to_blender,
     attach_armature_modifier,
     bind_rigid_mesh_to_bone,
     build_blender_armature,
@@ -27,7 +31,9 @@ from .armature_builder import (
 )
 from .material_builder import resolve_and_build_materials
 from .mesh_builder import create_mesh_object
-from .ship_skins import PART_STYLE_KEY, record_kit_skins, tag_part_object
+from .ship_skins import PART_MSET_KEY, PART_STYLE_KEY, record_kit_skins, tag_part_object
+
+FX_COSTUME_KEY = "sto_fx_costume"  # set on the armatures and meshes of a costume an FX spawns on the ship
 
 # Sub-LOD models end in _L1.._L4, sometimes zero-padded or with a stray underscore (_L002, _L2_).
 _SUB_LOD_SUFFIX_RE = re.compile(r"_l0*[1-4]_?$", re.IGNORECASE)
@@ -49,7 +55,8 @@ def _filter_mset_models(
     exclude_model_names: Optional[Set[str]] = None,
 ) -> List[MsetModel]:
     if exclude_model_names:
-        models = [m for m in models if m.name.strip().lower() not in exclude_model_names]
+        # A model's sub-LODs go with it: left behind, they would stand in for it below.
+        models = [m for m in models if _SUB_LOD_SUFFIX_RE.sub("", m.name.strip()).lower() not in exclude_model_names]
     if not models:
         return []
 
@@ -330,6 +337,29 @@ def import_retail_ship(
                     bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
         all_objs.extend(objs)
 
+    all_objs.extend(
+        attach_fx_costumes(
+            vfs,
+            resolver,
+            resolve_ship_fx_costumes(catalog, arm_obj, entry.skeleton_name),
+            arm_obj,
+            col,
+            scale=scale,
+            import_animations=import_animations,
+            lod_index=lod_index,
+            import_materials=import_materials,
+            import_normals=import_normals,
+            import_uvs=import_uvs,
+            import_vertex_colors=import_vertex_colors,
+            import_weights=import_weights,
+            prefer_htex=prefer_htex,
+            pack_textures=pack_textures,
+            crunch_exe=crunch_exe,
+            tex_cache=tex_cache,
+            model_headers=model_headers,
+        )
+    )
+
     if import_materials:
         # The ship imports in its own costume's look, the first skin; the rest are recorded for swapping later.
         skins = catalog.resolve_retail_skins(entry)
@@ -340,6 +370,128 @@ def import_retail_ship(
         import_animations_for_armature(vfs, arm_obj, skel_data, skel_path, scale=scale)
 
     return col, all_objs
+
+
+def resolve_ship_fx_costumes(catalog: Optional[StoShipCatalog], arm_obj, costume_skeleton: str) -> List[ShipFxCostume]:
+    """The costumes the FX of the ship's costume skeleton spawn on the armature's bones (none without one)."""
+    if catalog is None or arm_obj is None or not costume_skeleton:
+        return []
+    return catalog.resolve_fx_costumes(costume_skeleton, [b.name for b in arm_obj.data.bones])
+
+
+def fx_placement_matrix(transforms, scale: float):
+    """Blender matrix of an FX chain's keyframe placements (`ShipFxCostume.transforms`), outermost first.
+
+    Each is translate, rotate, scale in its parent's space; rotations convert as skeleton rotations do. The
+    Aetherian Dreadnought's bottom spinner comes out upside down and its corner spinners on their sides.
+    """
+    import mathutils
+
+    out = mathutils.Matrix.Identity(4)
+    for tf in transforms:
+        sx, sy, sz = tf.scale
+        out = (
+            out
+            @ mathutils.Matrix.Translation(_cryptic_vec3_to_blender(tf.position, scale))
+            @ _cryptic_quat_to_blender(tf.orientation).to_matrix().to_4x4()
+            @ mathutils.Matrix.Diagonal((sx, sz, sy, 1.0))  # Cryptic Y up is Blender Z
+        )
+    return out
+
+
+def attach_fx_costumes(
+    vfs: StoVfs,
+    resolver: StoMaterialResolver,
+    fx_costumes: Sequence[ShipFxCostume],
+    arm_obj,
+    collection,
+    *,
+    scale: float,
+    import_animations: bool,
+    **mesh_options,
+) -> List[object]:
+    """Import costumes the ship's FX spawn on its bones (`resolve_ship_fx_costumes`), each on its own skeleton.
+
+    The Aetherian ships' spinning, resizing pieces are such costumes: they run on Core_Uberobject and play
+    its looping clip, while the ship's bone carries them (and scales them, as in the Dreadnought's warp).
+    `mesh_options` go to `import_mset_from_vfs`. Returns the meshes, which ship skins leave alone.
+    """
+    import bpy
+    import mathutils
+
+    if arm_obj is None or not fx_costumes:
+        return []
+
+    fx_col = bpy.data.collections.new(name=f"{collection.name}_FX"[:63])
+    collection.children.link(fx_col)
+    skels: Dict[str, object] = {}
+    actions: Dict[str, Tuple[object, object]] = {}
+    created: List[object] = []
+    for fxc in fx_costumes:
+        bone = arm_obj.data.bones.get(fxc.bone)
+        if bone is None:
+            continue
+        skel = skels.get(fxc.skeleton_path)
+        if skel is None:
+            skel = skels[fxc.skeleton_path] = parse_skel_bytes(vfs.read_bytes(fxc.skeleton_path))
+        sub_arm = build_blender_armature(
+            skel, f"{fxc.costume_id}_{fxc.bone}"[:63], collection=fx_col, scale=scale, skel_path=fxc.skeleton_path
+        )
+        sub_arm[FX_COSTUME_KEY] = fxc.costume_id
+        # Bone parenting places a child at the bone's tail; the parent inverse moves it back to the bone's head,
+        # so the costume's root sits on the bone and follows its full pose (scale included).
+        sub_arm.parent = arm_obj
+        sub_arm.parent_type = "BONE"
+        sub_arm.parent_bone = bone.name
+        sub_arm.matrix_parent_inverse = mathutils.Matrix.Translation((0.0, -bone.length, 0.0))
+        sub_arm.matrix_basis = fx_placement_matrix(fxc.transforms, scale)
+
+        sub_lookup = {b.name.lower(): b.name for b in skel.bones}
+        sub_world = compute_skel_world_matrices(skel, scale=scale)
+        for spec in fxc.parts:
+            # Costume bones of a sub-skeleton read "Core_Uberobject.Head".
+            sub_bone = sub_lookup.get(spec.bone.rsplit(".", 1)[-1].strip().lower(), skel.bones[0].name)
+            objs = import_mset_from_vfs(
+                vfs,
+                resolver,
+                spec.mset_path,
+                collection=fx_col,
+                scale=scale,
+                skip_hidden=True,
+                target_model_name=spec.model_name or None,
+                material_override=spec.material_name,
+                preferred_ctexs=spec.ctex_names,
+                tint_colors=spec.colors,
+                skel_bone_lookup=sub_lookup,
+                fallback_bone=sub_bone,
+                **mesh_options,
+            )
+            for obj in objs:
+                if PART_MSET_KEY in obj:
+                    del obj[PART_MSET_KEY]  # skins restyle the ship's own parts only
+                obj[FX_COSTUME_KEY] = fxc.costume_id
+                if len(obj.vertex_groups) > 0:
+                    attach_armature_modifier(obj, sub_arm)
+                else:
+                    bind_rigid_mesh_to_bone(obj, sub_arm, sub_bone, sub_world.get(sub_bone.lower()))
+            created.extend(objs)
+
+        if import_animations and fxc.clip_path:
+            hit = actions.get(fxc.clip_path)
+            if hit is None:
+                try:
+                    anim = parse_atrk_bytes(vfs.read_bytes(fxc.clip_path), source_path=fxc.clip_path)
+                except Exception:
+                    continue
+                # The game loops it for as long as the ship lives: it cycles past its last frame.
+                hit = actions[fxc.clip_path] = build_blender_action(anim, sub_arm, skel=skel, scale=scale, cyclic=True)
+            action, slot = hit
+            if sub_arm.animation_data is None:
+                sub_arm.animation_data_create()
+            sub_arm.animation_data.action = action
+            if slot is not None and hasattr(sub_arm.animation_data, "action_slot"):
+                sub_arm.animation_data.action_slot = slot
+    return created
 
 
 def _infer_kit_slot(part_path: str, resolver: StoMaterialResolver) -> str:
@@ -409,6 +561,16 @@ def assemble_ship_kit(
         parts = vfs.find_ship_parts(ship_prefix, include_decals=include_decals)
     if not parts:
         raise FileNotFoundError(f"No ship .mset parts matched prefix: {ship_prefix}")
+
+    # The kit imports in its first skin (the default preset); the rest are recorded for swapping later. A preset
+    # also names the parts it wears: those show and the kit's others are hidden. They go first, so each slot's
+    # mountpoints come from the part the ship wears (the Aetherian Dreadnought's own mission pod, not the
+    # Nirvana's that sorts ahead of it).
+    skins = catalog.resolve_kit_skins(kit) if kit is not None else []
+    part_styles = skins[0].styles if skins else {}
+    preset_parts = skins[0].parts if skins else None
+    if preset_parts:
+        parts.sort(key=lambda p: p.lower() not in preset_parts)
 
     root_col = bpy.data.collections.new(name=f"STO_Kit_{col_label}"[:63])
     bpy.context.scene.collection.children.link(root_col)
@@ -482,10 +644,6 @@ def assemble_ship_kit(
             skel_world_mats = compute_skel_world_matrices(skel_data, scale=scale)
             skel_bone_lookup = {b.name.lower(): b.name for b in skel_data.bones}
 
-    # The kit imports in its first skin (the default preset); the rest are recorded for swapping later.
-    skins = catalog.resolve_kit_skins(kit) if kit is not None else []
-    part_styles = skins[0].styles if skins else {}
-
     slot_cols: Dict[str, object] = {}
     slot_counts: Dict[str, int] = {}
     tex_cache: Dict[object, object] = {}
@@ -510,6 +668,11 @@ def assemble_ship_kit(
             part_own_model[part_path] = own
     owned_models = set(part_own_model.values())
 
+    # A model an FX costume spawns is left to it: the kit also holds a static copy of the Nirvana's mission pod,
+    # which in game only its Squares costume wears, animated.
+    fx_costumes = resolve_ship_fx_costumes(catalog, arm_obj, kit_skeleton)
+    fx_models = {p.model_name.strip().lower() for fxc in fx_costumes for p in fxc.parts if p.model_name}
+
     def _slot_collection(slot_name: str):
         sub_col = slot_cols.get(slot_name)
         if sub_col is None:
@@ -522,6 +685,10 @@ def assemble_ship_kit(
     for part_path in parts:
         stem = os.path.basename(part_path).rsplit(".", 1)[0]
         cgeo = resolver._find_cgeo(stem, stem)
+        # A piece worn on a sub-skeleton ("Core_Uberobject.Head": the Aetherian spinners) is no ship part: the
+        # ship's FX spawn it on its own skeleton (`attach_fx_costumes`). Here it would sit frozen on the hull.
+        if cgeo is not None and "." in (cgeo.bone or ""):
+            continue
         slot = _infer_kit_slot(part_path, resolver)
         part_bone_name = None
         rest_mat = None
@@ -547,7 +714,7 @@ def assemble_ship_kit(
             crunch_exe=crunch_exe,
             tex_cache=tex_cache,
             skip_hidden=True,
-            exclude_model_names=(owned_models - {part_own_model.get(part_path)}) if cgeo is not None else None,
+            exclude_model_names=((owned_models - {part_own_model.get(part_path)}) if cgeo is not None else set()) | fx_models,
             model_headers=model_headers,
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",
@@ -586,7 +753,11 @@ def assemble_ship_kit(
                     attach_armature_modifier(obj, arm_obj, rest_matrix=rest_mat)
                 else:
                     bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
-        if hide_alternate_variants and (variant_idx > 0 or prebuilt or proxy):
+        if preset_parts:
+            hidden = part_path.lower() not in preset_parts
+        else:
+            hidden = variant_idx > 0 or prebuilt or proxy
+        if hide_alternate_variants and hidden:
             for obj in objs:
                 try:
                     obj.hide_viewport = True
@@ -599,6 +770,29 @@ def assemble_ship_kit(
         record_kit_skins(
             root_col, skins, skins[0].skin_id, prefer_htex=prefer_htex, pack_textures=pack_textures
         )
+
+    all_objs.extend(
+        attach_fx_costumes(
+            vfs,
+            resolver,
+            fx_costumes,
+            arm_obj,
+            root_col,
+            scale=scale,
+            import_animations=import_animations,
+            lod_index=lod_index,
+            import_materials=import_materials,
+            import_normals=import_normals,
+            import_uvs=import_uvs,
+            import_vertex_colors=import_vertex_colors,
+            import_weights=import_weights,
+            prefer_htex=prefer_htex,
+            pack_textures=pack_textures,
+            crunch_exe=crunch_exe,
+            tex_cache=tex_cache,
+            model_headers=model_headers,
+        )
+    )
 
     if arm_obj is not None and import_animations and skel_match:
         import_animations_for_armature(vfs, arm_obj, skel_data, skel_match, scale=scale)

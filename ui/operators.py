@@ -227,6 +227,27 @@ def sync_browser_list(context) -> None:
         props.ship_prefix = items[0].vfs_path
 
 
+def _select_imported_ship(context, col, objs) -> None:
+    """Select an imported ship's shown parts and make its armature (else its first part) active.
+
+    An active part is what shows the Ship Skin panel, so the skins are at hand right after the import.
+    """
+    view_layer = context.view_layer
+    for ob in view_layer.objects:
+        if ob.select_get():
+            ob.select_set(False)
+    in_layer = set(view_layer.objects)
+    arm = next((ob for ob in col.objects if ob.type == "ARMATURE"), None)
+    if arm is not None and arm not in in_layer:
+        arm = None
+    shown = [ob for ob in objs if ob in in_layer and not ob.hide_viewport and not ob.hide_get()]
+    for ob in shown + ([arm] if arm is not None else []):
+        ob.select_set(True)
+    active = arm if arm is not None else (shown[0] if shown else None)
+    if active is not None:
+        view_layer.objects.active = active
+
+
 class STO_OT_autodetect_piggs(Operator):
     bl_idname = "sto.autodetect_piggs"
     bl_label = "Auto-Detect STO Piggs"
@@ -480,6 +501,7 @@ class STO_OT_import_retail_ship(Operator):
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
+        _select_imported_ship(context, col, objs)
         self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'")
         return {"FINISHED"}
 
@@ -541,6 +563,7 @@ class STO_OT_import_ship_kit(Operator):
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
+        _select_imported_ship(context, col, objs)
         self.report({"INFO"}, f"Assembled {len(objs)} parts into collection '{col.name}'")
         return {"FINISHED"}
 
@@ -562,7 +585,8 @@ def _ship_skin_items(_self, context):
 
 class STO_OT_set_ship_skin(Operator):
     """Re-skin the selected assembled ship or ship kit with a preset costume or a hull material from the
-    ship tailor (materials are rebuilt in place; geometry, armature and animation are kept)"""
+    ship tailor (materials are rebuilt in place; on a kit a preset also shows the parts it wears and hides the
+    rest; armature and animation are kept)"""
 
     bl_idname = "sto.set_ship_skin"
     bl_label = "Set Ship Skin"

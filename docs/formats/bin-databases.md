@@ -18,6 +18,8 @@ This page lists each `Bin/*.Bin` file the addon reads, its record layout as far 
 | [`Costumeskeleton.Bin`](#costumeskeletonbin) | Inline | `load_costume_skeleton_map` | Costume skeleton name → `.skel` path |
 | [`Objlib.Bin`](#objlibbin) | Inline | `StoPropCatalog` | Object library group tree, transforms, material swaps |
 | [`Dyncostume.Bin`](#dyncostumebin) | Inline | `parse_dyncostume_bin` | Animated/dynamic props: skeleton + parts |
+| [`Dynfx.Bin`](#dynfxbin-fx-spawned-costumes) | PSS | `StoFxCostumeIndex` | Costumes a ship's FX spawn on its bones |
+| [`Dynanimchart.Bin`](#dynanimchartbin) | Inline | `StoFxCostumeIndex` | Anim chart: which clip a costume's anim bits play |
 | [`Clientmessagesenglish.Bin`](bin-containers.md#localized-messages-clientmessagesenglishbin) | Inline | `load_english_messages` | English display names |
 
 All databases are loaded lazily the first time a catalog needs them. A database that is missing or fails to parse is treated as empty.
@@ -171,6 +173,8 @@ Ship species also define the **ship kits**. A kit collects every CGEO whose scop
 
 A kit's or retail ship's **skins** (`StoShipCatalog.resolve_kit_skins`, `resolve_retail_skins`) are what the ship tailor lets you put on it. A retail ship starts with its own costume; a kit with its species' first preset. The species' other presets follow, then the hull materials. Only hull parts whose CGEO lists two or more materials count as a choice (a one-item list such as the Constitution's `Mat_Ship_Fed_Tos_Nacelle_Outer` caps is a fixed piece). A material is offered if at least half as many of those parts list it as list the most-listed one, which keeps per-part extras out (Fc1 offers its 27 tailor materials, each listed by 39 of 126 hull parts, but not `Ship_Prt_Brg_Overlay`, listed by 9). A material skin puts that material, with its own colours, on every hull part that lists it, and on hull parts that list nothing but wear an offered material (the Constitution's nacelles and side stanchions); window pods and decals keep the first skin's style. Kit parts are keyed by `.mset` path, retail parts by CGEO name: the Fs5a shows one mission-pod window mesh under two CGEOs in two materials. The menu name is the material's English tailor name: the fourth string of its `Costumematerial.Bin` record is an `M.*` message key (`Ship_Rmn_Type0` → `M.Zhflcf1` → "Aged Romulan").
 
+A kit's preset skin is also a **configuration** (`resolve_kit_preset_parts`): the kit `.mset`s its costume's CGEOs resolve to. A kit imports showing only its default preset's parts, and switching to another preset shows that preset's parts and hides the rest; hull-material skins leave the parts shown as they are. A kit's slots can hold several ships' parts. The Aetherian Dreadnought's Missionpod slot holds the Nirvana's (`Aetb1`) and the station's (`Aetsb1`) pods next to its own, and the Nirvana's sorts first, so the first-part-per-slot rule showed the wrong pod. The preset's parts are sorted first, so bone mountpoints come from the parts it wears. A preset counts as a configuration only if at least half of its hull parts (not window pods or decals) are the kit's. A kit keyed by a shared species code can carry another faction's presets: the Kazon `ship_kd1` kit holds the Klingon `Kd1a` window pods and decals but none of its hull. A kit whose default preset is no configuration keeps the first-part-per-slot rule. 447 of 810 kits have a configuration; in 108 the default preset wears a different part than the first one in some slot, and in 151 the presets differ in parts. Bones are fitted to the default preset's parts at import and are not refitted when the preset changes.
+
 ## Playercostume.Bin
 
 **Body:** PSS. Every costume (player species presets, bridge officers, NPCs, creatures, ships, animated objects) is a record. The source file path classifies it:
@@ -232,6 +236,8 @@ The ship and character resolvers then apply extra rules:
 ## Costumeskeleton.Bin
 
 **Body:** inline records. `pstr name`, then a *string scan* of `[1:10]`. Each candidate `x` is tried as `x`, `skel_x` and `x` without `_skeleton` against the `.skel` stem index. Names already resolved through Skelinfos are not overridden.
+
+The record also lists the FX the skeleton's wearer always runs (`Cfx_Ship_Aetherian_Costume_Spinners`, `Fxshipdamage_*`, …): a *string scan* match against `Dynfx.Bin` names. See [Dynfx.Bin](#dynfxbin-fx-spawned-costumes).
 
 When a `.skel` stem matches several files, the stem index prefers `/ground/` and penalizes `/old/`, `_test`, `/face/`, `/coredefault/` and `/space/ships/` (characters). For ships, `/space/ships/` is preferred.
 
@@ -306,3 +312,39 @@ part_count × {
 ```
 
 Parts whose `.mset` stem is not in the VFS are dropped.
+
+## Dynfx.Bin (FX-spawned costumes)
+
+**Body:** PSS, one record per FX, read only as its string list (`get_strings`): the record name and its `.Dfx` path lead, then the names the FX refers to. Among them `StoFxCostumeIndex` picks out three kinds by which name set they belong to:
+
+- another FX (a `Dynfx.Bin` name): a child FX,
+- a costume (a `Playercostume.Bin` name): spawned at the FX's bone,
+- a bone of the ship's skeleton: where this FX and its children attach. An FX that names none (`ParentFX`) attaches at its parent's bone.
+
+Starting from the costume skeleton's FX list ([Costumeskeleton.Bin](#costumeskeletonbin)), the walk yields `(costume, bone)` pairs. Only the Aetherian ships use this in the live data:
+
+| Ship skeleton | Costume FX | Costume → bone |
+|---|---|---|
+| `Ship_Aetd1_Skeleton` | `Cfx_Ship_Aetherian_Costume_Spinners` | `Ship_Aet_Aetd1_Triangles_Corner` → `Fxspinnercornertl` / `tr` / `tf`, `Fxspinnerbottom`; `..._Triangles_Top` → `Fxspinnertop` |
+| `Ship_Aetb1_Skeleton` | `Cfx_Ship_Aetb1_Costume_Squares` | `Ship_Aet_Aetb1_Squares` → `Missionpod` |
+| `Ship_Aetsb1_Skeleton` | `Cfx_Ship_Aetsb1_Costume_Diamonds` | `Ship_Aet_Aetsb1_Diamonds` → `Missionpod` |
+
+**Placement:** an FX can also move what it spawns. Its first keyframe sets `Position`, `Scale` and `Orientation`. `StoFxCostumeIndex.fx_transform` reads that keyframe from the record's packed bits (`get_record_bits`). The keyframe struct's columns come from the client's ParseTable: `Position` (3), `DrawOffset` (3), `Velocity` (3), `Scale` (3), …, `Orientation` (4), …, `SplatProjectionOrientation` (4). All of them are floats. Each one is stored as a sparse array: per present element there is 1 bit, a packed (1) index step and an f32, and a 0 bit ends the array. After each field come a "more" bit and a packed (2) column step. The root FX struct is laid out at runtime, so the decoder does not look for the keyframe at a fixed offset. It tries every bit offset and column, and takes the first parse that decodes a unit quaternion and has finite, non-zero fields. The quaternion is stored conjugated, like skeleton rotations (`_cryptic_quat_to_blender`).
+
+The transforms compose from the outermost FX inward. An FX that names a bone starts a new chain at that bone, so a parent's transform does not carry over to it. On the Dreadnought, `C_` FX turn a spinner to face its corner, and the `P_` FX that spawns it then offsets and tilts it. For example, `Fxspinnertop` gets a 30° tilt, and `Fxspinnercornertr` gets a 90° turn from its `C_` FX and a further 60° turn from its `P_` FX. Without these transforms the spinners would stand upright and cut through the hull. The importer applies the chain as the sub-skeleton's rest offset (`fx_placement_matrix`).
+
+The spawned costumes are object costumes (`CostumeType` 5) on the `Core_Uberobject` skeleton. Their parts sit on sub-skeleton bones (`Core_Uberobject.Head`), and their meshes are skinned to its `Hips` / `Waist` / `Chest` / `Head`. The importer builds that skeleton, bone-parents it to the ship bone so the ship's own bone animation (scale included) carries it, and plays the costume's clip in a loop. Kits leave out the static copies of those models (the `.mset`s of the Dreadnought's triangles, the Nirvana's mission pod): the ships' own costumes do not wear them.
+
+## Dynanimchart.Bin
+
+**Body:** inline records, read by *string scan*. After the chart name and its file come the bits the chart uses (some as comma-joined combinations), then entries of the form `Default, <move>, <bit>…`:
+
+```
+Core_Uberobject, Core/Core_Uberobject, Base, Freeze, …, Atherianmode, Aetb1, Aetsb1, Atherianmode, Stun, …,
+Default, Default, Core_Uberobject_Idle,
+Default, Sto_Uberobject_Atherian_Ship_Idle, Atherianmode,
+Default, Sto_Uberobject_Aetb1_Ship_Idle, Aetb1,
+Default, Sto_Uberobject_Atherian_Ship_Disabled, Atherianmode, Stun, …
+```
+
+A costume's `ArtistData.ConstantBits` ([Playercostume.Bin](#playercostumebin)) pick the entry whose bits it holds the most of. The chart has the costume skeleton's name, and the move names the `.atrk` stem played.

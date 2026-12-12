@@ -137,8 +137,12 @@ def build_blender_action(
     scale: float = 0.3048,
     action_name: Optional[str] = None,
     assign_to_armature: bool = False,
+    cyclic: bool = False,
 ) -> Tuple[object, Optional[object]]:
-    """Create a Blender 5.2 Slotted Action from parsed STO AnimTrackData."""
+    """Create a Blender 5.2 Slotted Action from parsed STO AnimTrackData.
+
+    `cyclic` puts a Cycles modifier on every curve, so the clip repeats outside its frame range.
+    """
     import bpy
 
     if action_name:
@@ -181,6 +185,11 @@ def build_blender_action(
             for idx in range(3):
                 fc = _ensure_fcurve(fcurves, f"{bpath}.scale", idx, pb.name)
                 _populate_fcurve(fc, track.scale_frames, scl_bl[:, idx])
+
+    if cyclic:
+        for fc in fcurves:
+            if not any(m.type == "CYCLES" for m in fc.modifiers):
+                fc.modifiers.new(type="CYCLES")
 
     try:
         action.use_frame_range = True

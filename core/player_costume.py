@@ -37,6 +37,7 @@ class CostumeRecord:
     skeleton: str
     skin_color: Optional[RGBA]
     parts: List[CostumePart]
+    anim_bits: Tuple[str, ...] = ()  # ArtistData.ConstantBits: pick the clips its skeleton's anim chart plays
 
 
 def _rgba(v) -> RGBA:
@@ -74,9 +75,12 @@ def decode_costume(player_costumes: PackedStructBin, costume_id: str) -> Optiona
             )
         )
     skin = rec.get("ColorSkin")
+    artist = rec.get("ArtistData") or {}
+    bits = tuple(b["Name"] for b in (artist.get("ConstantBits") or ()) if b and b.get("Name"))
     return CostumeRecord(
         name=rec.get("Name") or costume_id,
         skeleton=rec.get("Skeleton") or "",
         skin_color=_rgba(skin) if skin else None,
         parts=parts,
+        anim_bits=bits,
     )
