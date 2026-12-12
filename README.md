@@ -17,6 +17,14 @@ A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importin
 
 **Ship skins**: the Thrai Warbird kit re-skinned after import from the **Ship Skin** panel: the Thrai preset, Aged Romulan, D'Deridex and T'Varo hull materials.
 
+![Aetherian Dreadnought in its two costumes: Aetherian Harmony and the Chimeran NPC costume](docs/images/aetd1_costumes_grid.png)
+
+**Ship configurations**: the Aetherian Dreadnought in its two costumes. Aetherian Harmony (left) is the kit's default preset, which shows only the parts the costume wears. The Chimeran NPC costume (right) uses the same hull with its overlay growths.
+
+![Aetherian Dreadnought kit playing its Ship_Aetd1_Agromode animation in a loop, its sections spreading apart and closing](docs/images/aetd1_agromode.gif)
+
+**Ship animation**: the Aetherian Harmony kit playing `Ship_Aetd1_Agromode`, imported from its `.atrk` clip onto the ship skeleton. The spinning corner and top pieces are costumes the ship's FX spawn, each on its own `Core_Uberobject` skeleton with its own looping clip. In this GIF that clip is sped up from 240 to 180 frames, so both clips loop together.
+
 ## Key Blender 5.2 Features
 - **Direct `.hogg` Virtual File System**: Reads `bins.hogg`, `data.hogg`, and `texture*.hogg` (including DataList Journals) directly on disk without extracting 100+ GB of unpacked files.
 - **NumPy-Vectorized `.mset` Geometry Decoding**: Vectorized Cryptic 2-bit delta decompression and `mesh.*.foreach_set()` population for vertices, triangles, custom split normals, dual UV maps, vertex colors, subobject materials, and bone weights.
