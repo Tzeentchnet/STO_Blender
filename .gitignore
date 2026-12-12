@@ -4,3 +4,4 @@ __pycache__/
 dist/
 *.blend1
 CLAUDE.md
+.claude/
