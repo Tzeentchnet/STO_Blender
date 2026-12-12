@@ -264,7 +264,7 @@ class StoImporterSceneProps(PropertyGroup):
     )
     ship_prefix: StringProperty(
         name="Ship Prefix",
-        description="Ship prefix used by Ship Kit Assembler (e.g. Ship_Fed_Fe5, Ship_Fed_Fc5fx)",
+        description="Ship kit to assemble: a kit id from the browser (e.g. ship_fc5fxhe) or a ship prefix (e.g. Ship_Fed_Fe5), which picks that prefix's largest kit",
         default="Ship_Fed_Fe5",
     )
     lod_index: IntProperty(name="LOD", default=0, min=0, max=4)

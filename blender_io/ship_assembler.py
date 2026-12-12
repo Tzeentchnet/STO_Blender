@@ -352,7 +352,10 @@ def assemble_ship_kit(
     pack_textures: bool = True,
     crunch_exe: Optional[str] = None,
 ) -> tuple[object, List[object]]:
-    """Find all .mset parts matching `ship_prefix`, organize into slot collections, and attach skeleton."""
+    """Find all .mset parts of a kit, organize them into slot collections, and attach the skeleton.
+
+    `ship_prefix` is a catalog `kit_id` (what the browser passes) or a prefix such as `Ship_Fed_Fe5`.
+    """
     import bpy
 
     if model_headers is None:
@@ -360,9 +363,13 @@ def assemble_ship_kit(
 
     parts: List[str] = []
     kit_skeleton = ""
+    col_label = ship_prefix
     if catalog is not None:
         kit = catalog.get_ship_kit(ship_prefix)
         if kit is not None:
+            ship_prefix = kit.prefix
+            # Kits sharing a prefix (the Odyssey's separated sections) are named by their kit id instead.
+            col_label = kit.prefix if catalog.get_ship_kit(kit.prefix) is kit else kit.kit_id
             kit_skeleton = kit.skeleton_name
             for p in kit.mset_paths:
                 low = p.lower()
@@ -375,7 +382,7 @@ def assemble_ship_kit(
     if not parts:
         raise FileNotFoundError(f"No ship .mset parts matched prefix: {ship_prefix}")
 
-    root_col = bpy.data.collections.new(name=f"STO_Kit_{ship_prefix}"[:63])
+    root_col = bpy.data.collections.new(name=f"STO_Kit_{col_label}"[:63])
     bpy.context.scene.collection.children.link(root_col)
 
     skel_match = None
@@ -455,7 +462,7 @@ def assemble_ship_kit(
     def _slot_collection(slot_name: str):
         sub_col = slot_cols.get(slot_name)
         if sub_col is None:
-            sub_col = bpy.data.collections.new(name=f"{ship_prefix}_{slot_name}"[:63])
+            sub_col = bpy.data.collections.new(name=f"{col_label}_{slot_name}"[:63])
             root_col.children.link(sub_col)
             slot_cols[slot_name] = sub_col
             slot_counts[slot_name] = 0

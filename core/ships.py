@@ -133,11 +133,13 @@ class StoShipCatalog:
             return
         self._loaded = True
         self.resolver.ensure_loaded()
-        if restore_catalog_state(self, "ships", transient=("_skel_resolve_cache",)):
+        transient = ("_skel_resolve_cache", "_kit_by_key")
+        if restore_catalog_state(self, "ships", transient=transient):
             self._load_player_costumes()
+            self._index_kits()
             return
         self._build()
-        save_catalog_state(self, "ships", transient=("_skel_resolve_cache",))
+        save_catalog_state(self, "ships", transient=transient)
 
     def _load_player_costumes(self) -> None:
         if self._player_costumes is None and self.vfs.exists("Bin/Playercostume.Bin"):
@@ -350,10 +352,19 @@ class StoShipCatalog:
         species_kits.sort(key=lambda k: k.display_name.lower())
         extra_kits.sort(key=lambda k: k.display_name.lower())
         self.ship_kits = species_kits + extra_kits
-        self._kit_by_key = {}
+        # Kit ids must be unique: the browser selects by id. A VFS-only prefix can equal a species kit id
+        # (`ship_nsn_player` is both the Guramba kit and a lone Nsn_Player_Np1 hull), so later ones get a suffix.
+        taken: Dict[str, int] = {}
         for k in self.ship_kits:
-            self._kit_by_key.setdefault(k.kit_id.lower(), k)
-            self._kit_by_key.setdefault(k.prefix.lower(), k)
+            low_id = k.kit_id.lower()
+            n = taken.get(low_id, 0) + 1
+            taken[low_id] = n
+            if n > 1:
+                while f"{low_id}_{n}" in taken:
+                    n += 1
+                k.kit_id = f"{k.kit_id}_{n}"
+                taken[k.kit_id.lower()] = 1
+        self._index_kits()
 
         # Populate importable animation counts per ship & kit via resolved skeletons
         retail_skels: List[Optional[str]] = []
@@ -394,6 +405,25 @@ class StoShipCatalog:
         for k, sk in zip(self.ship_kits, kit_skels):
             if sk:
                 k.anim_count = anim_counts.get(sk.replace("\\", "/").lower(), 0)
+
+    def _index_kits(self) -> None:
+        """Key kits by their unique `kit_id`, then by prefix.
+
+        A prefix can name several kits (`Ship_Fed_Fc5f` is the Odyssey cruiser and three separated-section
+        kits), so the browser passes `kit_id`. A typed prefix resolves to the kit with the most parts.
+        """
+        by_key: Dict[str, ShipKitEntry] = {}
+        for k in self.ship_kits:
+            by_key.setdefault(k.kit_id.lower(), k)
+        by_prefix: Dict[str, ShipKitEntry] = {}
+        for k in self.ship_kits:
+            low_px = k.prefix.lower()
+            prev = by_prefix.get(low_px)
+            if prev is None or k.part_count > prev.part_count:
+                by_prefix[low_px] = k
+        for low_px, k in by_prefix.items():
+            by_key.setdefault(low_px, k)
+        self._kit_by_key = by_key
 
     def _collect_kit_assets(
         self,

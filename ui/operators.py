@@ -108,7 +108,7 @@ def sync_browser_list(context) -> None:
             for kit in kits:
                 entry = items.add()
                 entry.name = f"{kit.display_name} ({kit.part_count} parts)"
-                entry.vfs_path = kit.prefix
+                entry.vfs_path = kit.kit_id  # unique; several kits can share one prefix
                 entry.anim_count = kit.anim_count
                 sub = kit.skeleton_name or kit.species_id or kit.prefix
                 if kit.anim_count > 0:

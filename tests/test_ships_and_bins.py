@@ -288,3 +288,23 @@ def test_mountpoint_side_swap_rule():
     # Symmetric meshes (Ex3s1 nacelles) and unknown extents say nothing about their side.
     assert _mountpoint_side_swapped(4.72, (-0.72, 0.72)) is False
     assert _mountpoint_side_swapped(-9.64, None) is False
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_ship_kits_sharing_a_prefix_stay_selectable():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        cat = StoShipCatalog(vfs, StoMaterialResolver(vfs))
+        cat.ensure_loaded()
+        # Ship_Fed_Fc5f is the Odyssey cruiser kit and three separated-section kits. Each kit id reaches its
+        # own kit (the browser passes kit ids), and the bare prefix reaches the largest one, the cruiser.
+        fc5f = [k for k in cat.ship_kits if k.prefix.lower() == "ship_fed_fc5f"]
+        assert len(fc5f) >= 2
+        for kit in fc5f:
+            assert cat.get_ship_kit(kit.kit_id) is kit
+        assert cat.get_ship_kit("Ship_Fed_Fc5f") is max(fc5f, key=lambda k: k.part_count)
+        assert cat.get_ship_kit("Ship_Fed_Fc5f").kit_id == "ship_fc5f"
+        # Every kit in the catalog is reachable by its id.
+        assert all(cat.get_ship_kit(k.kit_id) is k for k in cat.ship_kits)
+    finally:
+        vfs.close()
