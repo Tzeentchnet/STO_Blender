@@ -10,7 +10,13 @@ from ..core.hogg import StoVfs
 from ..core.materials import StoMaterialResolver
 from ..core.modelheaders import StoModelHeaders
 from ..core.mset import MsetFile, MsetModel, parse_mset_bytes
-from ..core.ships import RetailShipEntry, StoShipCatalog, _skel_path_priority, classify_ship_part_kind
+from ..core.ships import (
+    RetailShipEntry,
+    StoShipCatalog,
+    _skel_path_priority,
+    classify_ship_part_kind,
+    is_ship_root_proxy,
+)
 from ..core.skel import apply_mountpoint_overrides, parse_skel_bytes
 from .anim_builder import import_animations_for_armature
 from .armature_builder import (
@@ -21,6 +27,7 @@ from .armature_builder import (
 )
 from .material_builder import resolve_and_build_materials
 from .mesh_builder import create_mesh_object
+from .ship_skins import PART_STYLE_KEY, record_kit_skins, tag_part_object
 
 _SUB_LOD_SUFFIX_RE = re.compile(r"_l[1-4]$", re.IGNORECASE)
 _SLOT_TOKEN_RE = re.compile(
@@ -176,6 +183,7 @@ def import_mset_from_vfs(
             skel_bone_lookup=skel_bone_lookup,
             fallback_bone=fallback_bone,
         )
+        tag_part_object(obj, vfs_path, mod.name or model_stem, lod.materials)
         created.append(obj)
     return created
 
@@ -301,6 +309,8 @@ def import_retail_ship(
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",
         )
+        for obj in objs:
+            obj[PART_STYLE_KEY] = part.cgeo_name.lower()  # skins restyle retail parts by Costumegeometry name
         if arm_obj is not None and objs:
             for obj in objs:
                 if getattr(obj, "vertex_groups", None) and len(obj.vertex_groups) > 0:
@@ -308,6 +318,12 @@ def import_retail_ship(
                 else:
                     bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
         all_objs.extend(objs)
+
+    if import_materials:
+        # The ship imports in its own costume's look, the first skin; the rest are recorded for swapping later.
+        skins = catalog.resolve_retail_skins(entry)
+        if skins:
+            record_kit_skins(col, skins, skins[0].skin_id, prefer_htex=prefer_htex, pack_textures=pack_textures)
 
     if arm_obj is not None and import_animations and skel_path:
         import_animations_for_armature(vfs, arm_obj, skel_data, skel_path, scale=scale)
@@ -364,6 +380,7 @@ def assemble_ship_kit(
     parts: List[str] = []
     kit_skeleton = ""
     col_label = ship_prefix
+    kit = None
     if catalog is not None:
         kit = catalog.get_ship_kit(ship_prefix)
         if kit is not None:
@@ -454,6 +471,10 @@ def assemble_ship_kit(
             skel_world_mats = compute_skel_world_matrices(skel_data, scale=scale)
             skel_bone_lookup = {b.name.lower(): b.name for b in skel_data.bones}
 
+    # The kit imports in its first skin (the default preset); the rest are recorded for swapping later.
+    skins = catalog.resolve_kit_skins(kit) if kit is not None else []
+    part_styles = skins[0].styles if skins else {}
+
     slot_cols: Dict[str, object] = {}
     slot_counts: Dict[str, int] = {}
     tex_cache: Dict[object, object] = {}
@@ -478,6 +499,7 @@ def assemble_ship_kit(
             raw_bone = cgeo.bone if (cgeo is not None and cgeo.bone) else slot
             part_bone_name = model_headers.resolve_skeleton_bone(raw_bone, skel_bone_lookup.values())
             rest_mat = skel_world_mats.get(part_bone_name.lower()) if part_bone_name else None
+        style = part_styles.get(part_path.lower())
         objs = import_mset_from_vfs(
             vfs,
             resolver,
@@ -498,6 +520,9 @@ def assemble_ship_kit(
             model_headers=model_headers,
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",
+            material_override=style.material_name if style is not None else "",
+            preferred_ctexs=style.ctex_names if style is not None else (),
+            tint_colors=style.colors if style is not None else None,
         )
         if not objs:
             continue
@@ -508,6 +533,15 @@ def assemble_ship_kit(
         prebuilt = cgeo is None and len(objs) > 1
         if prebuilt:
             slot = "Prebuilt"
+        # A ship's untextured root proxy (the grey Geo_Ship_Fed_Fc1_Type4 dome that only carries ship-wide
+        # mountpoints) is never drawn in game. It is hidden but keeps its place as the slot's first part, so
+        # no other part of the slot is shown in its stead.
+        proxy = (
+            not prebuilt
+            and cgeo is None
+            and slot == "Other"
+            and is_ship_root_proxy(vfs, resolver, model_headers, part_path)
+        )
         sub_col = _slot_collection(slot)
         for obj in objs:
             root_col.objects.unlink(obj)
@@ -521,7 +555,7 @@ def assemble_ship_kit(
                     attach_armature_modifier(obj, arm_obj, rest_matrix=rest_mat)
                 else:
                     bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
-        if hide_alternate_variants and (variant_idx > 0 or prebuilt):
+        if hide_alternate_variants and (variant_idx > 0 or prebuilt or proxy):
             for obj in objs:
                 try:
                     obj.hide_viewport = True
@@ -529,6 +563,11 @@ def assemble_ship_kit(
                 except AttributeError:
                     pass
         all_objs.extend(objs)
+
+    if import_materials and skins:
+        record_kit_skins(
+            root_col, skins, skins[0].skin_id, prefer_htex=prefer_htex, pack_textures=pack_textures
+        )
 
     if arm_obj is not None and import_animations and skel_match:
         import_animations_for_armature(vfs, arm_obj, skel_data, skel_match, scale=scale)

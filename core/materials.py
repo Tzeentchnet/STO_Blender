@@ -7,7 +7,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .cryptic_bin import PackedStructBin, iter_inline_records, read_pstr
+from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages, read_pstr
 from .hogg import StoVfs
 from .material_db import MaterialDatabase, MaterialGraph
 
@@ -260,6 +260,7 @@ class StoMaterialResolver:
         self._cgeo_by_name: Dict[str, CostumeGeoRecord] = {}
         self._cgeo_by_mset: Dict[str, List[CostumeGeoRecord]] = {}
         self._cgeo_by_model: Dict[str, List[CostumeGeoRecord]] = {}
+        self._material_messages: Optional[Dict[str, str]] = None
         self._index_loaded = False
 
     def ensure_loaded(self) -> None:
@@ -405,6 +406,23 @@ class StoMaterialResolver:
         if self._materials_bin is not None and self._materials_bin.has(low):
             return True
         return False
+
+    def material_display_name(self, name: str) -> str:
+        """The English name the game's tailor shows for a costume material, or "" if it has none.
+
+        A Cmat record's fourth string is its `M.*` message key: `Ship_Rmn_Type0` is "Aged Romulan",
+        `Ship_Mat_Rmn_Dderidex_Type1b` is "D'Deridex".
+        """
+        self.ensure_loaded()
+        low = name.strip().lower()
+        if not low or self._cmat_bin is None or not self._cmat_bin.has(low):
+            return ""
+        key = next((s for s in self._cmat_bin.get_strings(low)[1:5] if s.lower().startswith("m.")), "")
+        if not key:
+            return ""
+        if self._material_messages is None:
+            self._material_messages = load_english_messages(self.vfs, prefixes=("m.",))
+        return self._material_messages.get(key.lower(), "").strip()
 
     def _assign_channel(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.materials import StoMaterialResolver
 from STO_Blender.core.modelheaders import StoModelHeaders
-from STO_Blender.core.ships import StoShipCatalog
+from STO_Blender.core.ships import StoShipCatalog, is_ship_root_proxy
 from STO_Blender.core.mset import parse_mset_bytes
 from STO_Blender.core.skel import _mountpoint_side_swapped, apply_mountpoint_overrides, parse_skel_bytes
 
@@ -308,3 +309,161 @@ def test_ship_kits_sharing_a_prefix_stay_selectable():
         assert all(cat.get_ship_kit(k.kit_id) is k for k in cat.ship_kits)
     finally:
         vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_ship_kit_parts_share_the_default_costume_material():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        res = StoMaterialResolver(vfs)
+        cat = StoShipCatalog(vfs, res)
+        cat.ensure_loaded()
+        # Left to their Costumegeometry defaults the Re5 parts came out in two skins: the hull lists only
+        # Ship_Rmn_Type2, the nacelles, saucer and stanchions list Ship_Rmn_Typev first. The kit follows its
+        # default costume, the Aelahl, which paints every hull part with one material.
+        kit = cat.get_ship_kit("ship_re5")
+        assert kit.default_costume_id == "Ship_Rmn_Re5_Type1"
+        styles = cat.resolve_kit_part_styles(kit)
+        hull_parts = [p for p in kit.mset_paths if "winpods" not in p.lower()]
+        assert len(hull_parts) == 6
+        assert {styles[p.lower()].material_name for p in hull_parts} == {"Ship_Rmn_Mat_Type4"}
+        assert all(styles[p.lower()].colors for p in hull_parts)
+        # Geo_Ship_Rmn_Re5_Hull_Type1 is not in the costume (it uses Hull_Aelahl): it takes the bucket's material.
+        hull = next(p for p in hull_parts if p.lower().endswith("_hull_type1.mset"))
+        assert styles[hull.lower()].cgeo_name != "Geo_Ship_Rmn_Re5_Hull_Type1"
+        # Window pods take the costume's window material.
+        winpods = [p for p in kit.mset_paths if "winpods" in p.lower()]
+        assert winpods and all("winpods" in styles[p.lower()].material_name.lower() for p in winpods)
+    finally:
+        vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_ship_kits_keep_other_species_parts_out():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        cat = StoShipCatalog(vfs, StoMaterialResolver(vfs))
+        cat.ensure_loaded()
+        # 'fc1' is the Federation Fc1 and also the Fek'ihri and Ferengi Ship_Fek_Fc1 / Ship_Fer_Fc1. Their
+        # window pods have no bone on the Federation skeleton and floated around the Fc1 kit.
+        fc1 = cat.get_ship_kit("ship_fc1")
+        stems = [os.path.basename(p).lower() for p in fc1.mset_paths]
+        assert not any(s.startswith(("geo_ship_fek_", "geo_ship_fer_", "ship_fek_")) for s in stems)
+        # Parts the kit's own Costumegeometry records reference stay, whatever their prefix.
+        assert any(s.startswith("geo_ship_fed_fca_") for s in stems)
+        # The parts left out form kits of their own, so no part drops out of the catalog.
+        fek = cat.get_ship_kit("ship_fek_fc1")
+        assert fek is not None and any("fek_fc1_hullwinpods" in p.lower() for p in fek.mset_paths)
+        assert cat.get_ship_kit("ship_fer_fc1") is not None
+    finally:
+        vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_untextured_ship_root_proxies_are_recognised():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        res = StoMaterialResolver(vfs)
+        mh = StoModelHeaders(vfs)
+        # A grey dome carrying only the Ship_Fed_Fc1_Type4 costume's ship-wide mountpoints; it sat at the centre
+        # of the Fc1 kit. Greybox hull copies with the same traits are caught too.
+        for proxy in ("Geo_Ship_Fed_Fc1_Type4", "Geo_Ship_Gnr_Ge2_Type1", "Geo_Ship_Fer_Fc1_Player_Type1"):
+            path = next(p for p in vfs.mset_paths if os.path.basename(p).lower() == f"{proxy.lower()}.mset")
+            assert is_ship_root_proxy(vfs, res, mh, path), proxy
+        # Textured whole-ship models and real hull parts are not proxies.
+        for real in ("Geo_Ship_Gnr_Ge2_Type2", "Geo_Ship_Fed_Fc1_Hull_Type1"):
+            path = next(p for p in vfs.mset_paths if os.path.basename(p).lower() == f"{real.lower()}.mset")
+            assert not is_ship_root_proxy(vfs, res, mh, path), real
+    finally:
+        vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_ship_kit_skins_offer_presets_and_tailor_materials():
+    from STO_Blender.blender_io.ship_skins import encode_kit_skins
+
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        res = StoMaterialResolver(vfs)
+        cat = StoShipCatalog(vfs, res)
+        cat.ensure_loaded()
+        assert res.material_display_name("Ship_Mat_Rmn_Dderidex_Type1b") == "D'Deridex"
+
+        # Rb3: the Thrai preset first (the look it imports in), then the tailor's 14 hull materials.
+        kit = cat.get_ship_kit("ship_rb3")
+        skins = cat.resolve_kit_skins(kit)
+        assert skins[0].skin_id == "preset:Ship_Rmn_Rb3_Type1"
+        assert skins[0].styles == cat.resolve_kit_part_styles(kit)
+        labels = [s.label for s in skins[1:]]
+        assert len(labels) == 14 and labels[0] == "Aged Romulan" and "T'Varo" in labels
+        dd = next(s for s in skins if s.skin_id == "material:Ship_Mat_Rmn_Dderidex_Type1b")
+        hull = [p for p in kit.mset_paths if classify(p) == "hull"]
+        assert hull and all(dd.styles[p.lower()].material_name == "Ship_Mat_Rmn_Dderidex_Type1b" for p in hull)
+        assert all(dd.styles[p.lower()].colors is None for p in hull)  # the material's own colours
+        # Window pods and decals keep the preset's style.
+        for p in kit.mset_paths:
+            if classify(p) != "hull":
+                assert dd.styles[p.lower()] is skins[0].styles[p.lower()]
+
+        # Fc1: 126 hull parts, the 27 tailor materials each on 39 of them; nacelle caps and bridge overlays
+        # (listed by a handful of parts) are not offered.
+        fc1 = cat.get_ship_kit("ship_fc1")
+        fc1_skins = cat.resolve_kit_skins(fc1)
+        fc1_mats = [s.skin_id for s in fc1_skins if s.skin_id.startswith("material:")]
+        assert len(fc1_mats) == 27 and "material:Ship_Prt_Brg_Overlay" not in fc1_mats
+        assert sum(s.skin_id.startswith("preset:") for s in fc1_skins) == 9
+
+        # A kit with no preset still lists its import-time look first.
+        fek = cat.get_ship_kit("ship_fek_fc1")
+        fek_skins = cat.resolve_kit_skins(fek)
+        assert fek_skins[0].skin_id == "default" and fek_skins[0].styles == {} and len(fek_skins) > 1
+
+        # Recorded on the kit collection as compact JSON: each part path and distinct style once.
+        data = json.loads(encode_kit_skins(fc1_skins))
+        assert len(data["skins"]) == len(fc1_skins)
+        assert len(data["parts"]) == len({p for s in fc1_skins for p in s.styles})
+        assert all(len(s["map"]) == len(data["parts"]) for s in data["skins"])
+    finally:
+        vfs.close()
+
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_retail_ship_skins():
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        res = StoMaterialResolver(vfs)
+        cat = StoShipCatalog(vfs, res)
+        cat.ensure_loaded()
+
+        # The ship's own costume comes first, exactly as imported (keyed by Costumegeometry name).
+        con = cat.get_retail_ship("Ship_Fed_Fc1_Type5")
+        specs, _ = cat.resolve_retail_ship_parts(con)
+        skins = cat.resolve_retail_skins(con)
+        assert skins[0].skin_id == "preset:Ship_Fed_Fc1_Type5"
+        assert skins[0].styles == {sp.cgeo_name.lower(): sp for sp in specs}
+        # Then the species' other presets, then the tailor's hull materials.
+        ids = [s.skin_id for s in skins]
+        assert "preset:Ship_Fed_Fc1_Type8" in ids
+        mats = [i for i in ids if i.startswith("material:")]
+        assert len(mats) == 27
+        # One-item lists are fixed pieces, not tailor choices: the nacelle caps' material is not offered.
+        assert "material:Mat_Ship_Fed_Tos_Nacelle_Outer" not in mats
+        # Nacelles and side stanchions list no material but wear the hull's: they follow a material skin.
+        t8 = next(s for s in skins if s.skin_id == "material:Ship_Fed_Gc_Type8")
+        for name in ("geo_ship_fed_fca_nacellel_type5", "geo_ship_fed_fca_stanchionl_type5", "geo_ship_fed_fca_hull_type5"):
+            assert t8.styles[name].material_name == "Ship_Fed_Gc_Type8"
+        assert t8.styles["geo_ship_fed_fca_nacellelaa_type5"].material_name == "Mat_Ship_Fed_Tos_Nacelle_Outer"
+
+        # Fs5a draws one mission-pod window mesh twice, once per Costumegeometry record, in two materials.
+        fs5a = cat.resolve_retail_skins(cat.get_retail_ship("Ship_Fed_Fs5a_Type1"))[0].styles
+        assert fs5a["geo_ship_fed_fs3_missionpodwinpods_type1v"].material_name == "Ship_Fed_Winpods_Voyager_Spot"
+        assert fs5a["geo_ship_fed_fs3_missionpodwinpods_aeroshuttle"].material_name == "Ship_Window_Reflective_Type1"
+    finally:
+        vfs.close()
+
+
+def classify(mset_path: str) -> str:
+    from STO_Blender.core.ships import _classify_material_bucket
+
+    return _classify_material_bucket("", "", mset_path)

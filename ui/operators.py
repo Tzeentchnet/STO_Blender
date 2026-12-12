@@ -7,7 +7,7 @@ import time
 from typing import Dict
 
 import bpy
-from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ImportHelper
 
@@ -18,6 +18,7 @@ from ..blender_io.mesh_builder import create_mesh_object
 from ..blender_io.prop_assembler import import_prop
 from ..core.props import ObjlibTreeStats
 from ..blender_io.ship_assembler import assemble_ship_kit, import_mset_from_vfs, import_retail_ship
+from ..blender_io.ship_skins import KIT_SKIN_ACTIVE_KEY, apply_kit_skin, kit_collection_of, kit_skin_list
 from ..blender_io.texture_loader import create_blender_image, load_vfs_texture
 from ..blender_io.zone_assembler import import_zone
 from ..core.atrk import AtrkCompressedError, parse_atrk_bytes, parse_atrk_file
@@ -544,6 +545,85 @@ class STO_OT_import_ship_kit(Operator):
         return {"FINISHED"}
 
 
+_skin_items_cache: list = []  # enum items must outlive the callback: Blender keeps no reference to them
+
+
+def _ship_skin_items(_self, context):
+    col = kit_collection_of(getattr(context, "active_object", None)) if context else None
+    items = []
+    for i, (skin_id, label, desc) in enumerate(kit_skin_list(col) if col is not None else ()):
+        icon = "PRESET" if skin_id.startswith("preset:") else "MATERIAL"
+        items.append((skin_id, label, desc, icon, i))
+    if not items:
+        items.append(("NONE", "No skins", "", "BLANK1", 0))
+    _skin_items_cache[:] = items
+    return _skin_items_cache
+
+
+class STO_OT_set_ship_skin(Operator):
+    """Re-skin the selected assembled ship or ship kit with a preset costume or a hull material from the
+    ship tailor (materials are rebuilt in place; geometry, armature and animation are kept)"""
+
+    bl_idname = "sto.set_ship_skin"
+    bl_label = "Set Ship Skin"
+    bl_options = {"REGISTER", "UNDO"}
+    bl_property = "skin"
+
+    skin: EnumProperty(name="Skin", items=_ship_skin_items)
+
+    @classmethod
+    def poll(cls, context):
+        return kit_collection_of(context.active_object) is not None
+
+    def execute(self, context):
+        col = kit_collection_of(context.active_object)
+        if col is None or self.skin == "NONE":
+            return {"CANCELLED"}
+        vfs = get_vfs()
+        resolver = get_resolver()
+        if vfs is None or resolver is None:
+            self.report({"ERROR"}, "Skins are built from the STO archives: load them first (Refresh Index)")
+            return {"CANCELLED"}
+        _apply_material_options(context, resolver, context.scene.sto_importer)
+        prefs = get_addon_prefs(context)
+        crunch_exe = (prefs.crunch_exe_path if prefs else "") or None
+        label = dict((k, lbl) for k, lbl, _d in kit_skin_list(col)).get(self.skin, self.skin)
+        t0 = time.perf_counter()
+        try:
+            changed = apply_kit_skin(col, self.skin, vfs, resolver, crunch_exe=crunch_exe)
+        except Exception as exc:  # noqa: BLE001 - reported to the user
+            import traceback
+
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Skin failed: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{col.name}: {label} ({changed} parts, {time.perf_counter() - t0:.1f}s)")
+        return {"FINISHED"}
+
+
+class STO_OT_cycle_ship_skin(Operator):
+    """Step to the previous / next skin of the selected assembled ship or ship kit"""
+
+    bl_idname = "sto.cycle_ship_skin"
+    bl_label = "Cycle Ship Skin"
+    bl_options = {"REGISTER", "UNDO"}
+
+    step: IntProperty(default=1)
+
+    @classmethod
+    def poll(cls, context):
+        return kit_collection_of(context.active_object) is not None
+
+    def execute(self, context):
+        col = kit_collection_of(context.active_object)
+        keys = [k for k, _l, _d in kit_skin_list(col)]
+        if not keys:
+            return {"CANCELLED"}
+        cur = col.get(KIT_SKIN_ACTIVE_KEY, keys[0])
+        i = keys.index(cur) if cur in keys else 0
+        return bpy.ops.sto.set_ship_skin(skin=keys[(i + self.step) % len(keys)])
+
+
 class STO_OT_import_character(Operator):
     bl_idname = "sto.import_character"
     bl_label = "Import Assembled Character"
@@ -1032,6 +1112,8 @@ _CLASSES = (
     STO_OT_verify_archives,
     STO_OT_import_retail_ship,
     STO_OT_import_ship_kit,
+    STO_OT_set_ship_skin,
+    STO_OT_cycle_ship_skin,
     STO_OT_import_character,
     STO_OT_import_prop,
     STO_OT_import_zone,

@@ -14,6 +14,7 @@ from bpy.props import (
 )
 from bpy.types import Panel, PropertyGroup, UIList
 
+from ..blender_io.ship_skins import KIT_SKIN_ACTIVE_KEY, kit_collection_of, kit_skin_list
 from .operators import sync_browser_list
 from .preferences import draw_required_only_warning, get_vfs
 
@@ -545,11 +546,40 @@ class STO_PT_main_panel(Panel):
         col.prop(props, "import_weights")
 
 
+class STO_PT_ship_skin(Panel):
+    """Skins of the selected assembled ship or ship kit (shown once a part of one is active)."""
+
+    bl_label = "Ship Skin"
+    bl_idname = "STO_PT_ship_skin"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "STO Importer"
+
+    @classmethod
+    def poll(cls, context):
+        return kit_collection_of(context.active_object) is not None
+
+    def draw(self, context) -> None:
+        layout = self.layout
+        col = kit_collection_of(context.active_object)
+        skins = kit_skin_list(col)
+        cur = col.get(KIT_SKIN_ACTIVE_KEY, skins[0][0] if skins else "")
+        label = next((lbl for k, lbl, _d in skins if k == cur), cur or "Default")
+        layout.label(text=col.name, icon="OUTLINER_COLLECTION")
+        row = layout.row(align=True)
+        row.operator("sto.cycle_ship_skin", text="", icon="TRIA_LEFT").step = -1
+        row.operator_menu_enum("sto.set_ship_skin", "skin", text=label, icon="MATERIAL")
+        row.operator("sto.cycle_ship_skin", text="", icon="TRIA_RIGHT").step = 1
+        presets = sum(1 for k, _l, _d in skins if k.startswith("preset:"))
+        layout.label(text=f"{len(skins)} skins ({presets} presets, {len(skins) - presets} hull materials)", icon="INFO")
+
+
 _CLASSES = (
     StoBrowserItem,
     StoImporterSceneProps,
     STO_UL_browser_list,
     STO_PT_main_panel,
+    STO_PT_ship_skin,
 )
 
 

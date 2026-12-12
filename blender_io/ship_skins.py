@@ -1,0 +1,174 @@
+"""Skins of an assembled ship or ship kit: recorded at import, swapped in place afterwards.
+
+The ship's or kit's root collection keeps every skin the catalog offers (`StoShipCatalog.resolve_kit_skins`,
+`resolve_retail_skins`) as JSON
+under `sto_kit_skins`, and the active one under `sto_kit_skin`. Each imported part object keeps its .mset
+path, model name and material slot names, so a skin's materials can be rebuilt for it later. Geometry,
+armature and animation are untouched; only the mesh material slots change.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from ..core.hogg import StoVfs
+from ..core.materials import StoMaterialResolver
+from ..core.ships import ShipKitSkin, ShipPartSpec
+from .material_builder import resolve_and_build_materials
+
+KIT_SKINS_KEY = "sto_kit_skins"
+KIT_SKIN_ACTIVE_KEY = "sto_kit_skin"
+PART_MSET_KEY = "sto_mset_path"
+PART_MODEL_KEY = "sto_model_name"
+PART_SLOTS_KEY = "sto_slot_materials"
+PART_STYLE_KEY = "sto_style_key"  # set on retail ship parts: their Costumegeometry name; kit parts use the path
+
+_parsed_cache: Dict[str, Tuple[str, dict]] = {}
+
+
+def tag_part_object(obj, mset_path: str, model_name: str, slot_materials: Sequence[str]) -> None:
+    """Remember what a part was built from, so its materials can be rebuilt for another skin."""
+    obj[PART_MSET_KEY] = mset_path
+    obj[PART_MODEL_KEY] = model_name
+    obj[PART_SLOTS_KEY] = json.dumps(list(slot_materials))
+
+
+def _style_row(spec: ShipPartSpec) -> list:
+    colors = [list(c) for c in spec.colors] if spec.colors else None
+    return [spec.material_name, list(spec.ctex_names), colors]
+
+
+def encode_kit_skins(skins: Sequence[ShipKitSkin]) -> str:
+    """Skins as compact JSON: every part path and distinct style once, each skin a list of style indices."""
+    parts: List[str] = []
+    part_idx: Dict[str, int] = {}
+    for skin in skins:
+        for path in skin.styles:
+            if path not in part_idx:
+                part_idx[path] = len(parts)
+                parts.append(path)
+    styles: List[list] = []
+    style_idx: Dict[str, int] = {}
+    out_skins = []
+    for skin in skins:
+        idx_map = [-1] * len(parts)
+        for path, spec in skin.styles.items():
+            row = _style_row(spec)
+            key = json.dumps(row)
+            si = style_idx.get(key)
+            if si is None:
+                si = style_idx[key] = len(styles)
+                styles.append(row)
+            idx_map[part_idx[path]] = si
+        out_skins.append({"id": skin.skin_id, "label": skin.label, "desc": skin.description, "map": idx_map})
+    return json.dumps({"parts": parts, "styles": styles, "skins": out_skins}, separators=(",", ":"))
+
+
+def record_kit_skins(
+    collection,
+    skins: Sequence[ShipKitSkin],
+    active_id: str,
+    *,
+    prefer_htex: bool,
+    pack_textures: bool,
+) -> None:
+    collection[KIT_SKINS_KEY] = encode_kit_skins(skins)
+    collection[KIT_SKIN_ACTIVE_KEY] = active_id
+    collection["sto_prefer_htex"] = bool(prefer_htex)
+    collection["sto_pack_textures"] = bool(pack_textures)
+
+
+def _decoded(collection) -> dict:
+    raw = collection.get(KIT_SKINS_KEY, "")
+    key = collection.name_full
+    hit = _parsed_cache.get(key)
+    if hit is not None and hit[0] == raw:
+        return hit[1]
+    try:
+        data = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        data = {}
+    _parsed_cache[key] = (raw, data)
+    return data
+
+
+def kit_skin_list(collection) -> List[Tuple[str, str, str]]:
+    """`(skin id, label, description)` of every skin recorded on a kit collection, in menu order."""
+    return [(s["id"], s.get("label", s["id"]), s.get("desc", "")) for s in _decoded(collection).get("skins", ())]
+
+
+def kit_collection_of(obj):
+    """The assembled ship or kit collection (one carrying recorded skins) that holds `obj`, or None."""
+    if obj is None:
+        return None
+    import bpy
+
+    for col in bpy.data.collections:
+        if KIT_SKINS_KEY in col and col.all_objects.get(obj.name) is obj:
+            return col
+    return None
+
+
+def apply_kit_skin(
+    collection,
+    skin_id: str,
+    vfs: StoVfs,
+    resolver: StoMaterialResolver,
+    *,
+    crunch_exe: Optional[str] = None,
+) -> int:
+    """Rebuild every part's materials of a ship or kit collection for one skin. Returns how many parts changed."""
+    data = _decoded(collection)
+    skin = next((s for s in data.get("skins", ()) if s["id"] == skin_id), None)
+    if skin is None:
+        raise KeyError(f"{collection.name} has no skin '{skin_id}'")
+    styles = data.get("styles", [])
+    by_path = {
+        path: styles[si]
+        for path, si in zip(data.get("parts", ()), skin.get("map", ()))
+        if 0 <= si < len(styles)
+    }
+    prefer_htex = bool(collection.get("sto_prefer_htex", True))
+    pack_textures = bool(collection.get("sto_pack_textures", True))
+
+    tex_cache: Dict[object, object] = {}
+    changed = 0
+    for obj in collection.all_objects:
+        if obj.type != "MESH" or PART_MSET_KEY not in obj:
+            continue
+        mset_path = obj[PART_MSET_KEY]
+        try:
+            slot_names = json.loads(obj.get(PART_SLOTS_KEY, "[]"))
+        except (TypeError, ValueError):
+            continue
+        if not slot_names:
+            continue
+        row = by_path.get(obj.get(PART_STYLE_KEY) or mset_path.lower())
+        material, ctexs, colors = row if row is not None else ("", [], None)
+        tint = tuple(tuple(int(v) for v in c) for c in colors) if colors else None
+        mat_map = resolve_and_build_materials(
+            slot_names,
+            resolver,
+            vfs,
+            model_stem=os.path.basename(mset_path).rsplit(".", 1)[0],
+            model_name=obj.get(PART_MODEL_KEY, ""),
+            material_override=material,
+            prefer_htex=prefer_htex,
+            pack_textures=pack_textures,
+            crunch_exe=crunch_exe,
+            tex_cache=tex_cache,
+            preferred_ctexs=tuple(ctexs),
+            tint_colors=tint,
+        )
+        slots = obj.data.materials
+        swapped = False
+        for i, name in enumerate(slot_names):
+            mat = mat_map.get(name)
+            if mat is not None and i < len(slots) and slots[i] != mat:
+                slots[i] = mat
+                swapped = True
+        changed += swapped
+    collection[KIT_SKIN_ACTIVE_KEY] = skin_id
+    return changed
