@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 
 @dataclass(slots=True)
@@ -109,8 +109,14 @@ def apply_mountpoint_overrides(
     part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]],
     part_bones: Iterable[str] = (),
     skinned_bones: Iterable[str] = (),
+    part_x_extent: Optional[Callable[[str], Optional[Tuple[float, float]]]] = None,
 ) -> SkeletonData:
-    """Return a copy of `skel` with child bone positions overridden from per-part Mountpoints."""
+    """Return a copy of `skel` with child bone positions overridden from per-part Mountpoints.
+
+    `part_x_extent(bone_lower)` may return a part mesh's `(min_x, max_x)` in its own bone space. It is
+    asked only when a mountpoint would move that part bone across the centerline, to catch mountpoints
+    whose left/right labels are swapped (see `_mountpoint_side_swapped`).
+    """
     bones = [
         BoneNode(
             index=b.index,
@@ -138,6 +144,33 @@ def apply_mountpoint_overrides(
             cur = bn.parent_index
         return (px, py, pz)
 
+    def _to_world(bone_idx: int, v: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        px, py, pz = v
+        cur = bone_idx
+        while cur >= 0:
+            bn = bones[cur]
+            rx, ry, rz = _quat_rotate_vec3(bn.local_quat, (px, py, pz))
+            px = bn.local_pos[0] + rx
+            py = bn.local_pos[1] + ry
+            pz = bn.local_pos[2] + rz
+            cur = bn.parent_index
+        return (px, py, pz)
+
+    def _checked_mp(t_idx: int, p_idx: int, mp_pos: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        """Mirror `mp_pos` in x when it would put part bone `t_idx`'s mesh wholly on the wrong side."""
+        if part_x_extent is None:
+            return mp_pos
+        t_low = bones[t_idx].name.lower()
+        if t_low not in part_bone_set:
+            return mp_pos
+        cur_x = _rel_pos_from_ancestor(t_idx, -1)[0]
+        new_x = _to_world(p_idx, mp_pos)[0]
+        if min(abs(cur_x), abs(new_x)) < 1e-3 or (cur_x > 0) == (new_x > 0):
+            return mp_pos
+        if _mountpoint_side_swapped(new_x, part_x_extent(t_low)):
+            return (-mp_pos[0], mp_pos[1], mp_pos[2])
+        return mp_pos
+
     valid_parents = [
         (pbone.lower(), mps)
         for pbone, mps in part_mountpoints.items()
@@ -155,7 +188,7 @@ def apply_mountpoint_overrides(
                 continue
             b_low = b.name.lower()
             if b_low in mps and b_low not in skinned_set:
-                b.local_pos = mps[b_low]
+                b.local_pos = _checked_mp(b.index, p_idx, mps[b_low])
                 overridden_bones.add(b.index)
 
         # Pass 2: wrapped descendants via non-part Base/Crank wrapper bones
@@ -185,6 +218,7 @@ def apply_mountpoint_overrides(
             if direct_child_idx in overridden_bones:
                 continue
 
+            mp_pos = _checked_mp(b_idx, p_idx, mp_pos)
             cur_rel = _rel_pos_from_ancestor(b_idx, p_idx)
             dx = mp_pos[0] - cur_rel[0]
             dy = mp_pos[1] - cur_rel[1]
@@ -194,6 +228,26 @@ def apply_mountpoint_overrides(
             overridden_bones.add(direct_child_idx)
 
     return SkeletonData(name=skel.name, bones=bones)
+
+
+def _mountpoint_side_swapped(new_x: float, extent: Optional[Tuple[float, float]]) -> bool:
+    """True when a part mesh built on one side of its bone would land wholly on the other side of the ship.
+
+    A side part is modeled reaching outboard from its bone (Re3v's NacelleR spans local x 0.17..3.11). Its
+    hull mountpoint sometimes names the opposite side: all three Re3v hulls put `naceller` at x = -9.64,
+    where the skeleton has `Basenacellel`. Moved there, the right nacelle sits on the left, facing inward.
+    Mountpoints that cross the centerline but keep the mesh on its side (Fc34 and Ris_Sc1 pylons) are real,
+    and so are those for symmetric meshes, which do not say which side they belong to.
+    """
+    if not extent:
+        return False
+    lo, hi = extent
+    tol = 0.02 * (hi - lo) + 1e-3
+    if lo >= -tol:
+        return new_x + hi < 0.0
+    if hi <= tol:
+        return new_x + lo > 0.0
+    return False
 
 
 def parse_skel_file(filepath: str | Path) -> SkeletonData:

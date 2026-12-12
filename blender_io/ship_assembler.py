@@ -60,6 +60,37 @@ def _filter_mset_models(
     return filtered
 
 
+def _part_x_extent_lookup(vfs: StoVfs, part_meshes: Dict[str, Tuple[str, Optional[str]]]):
+    """Return `bone_lower -> (min_x, max_x)` of a part's LOD0 mesh in raw Cryptic space, read on first use.
+
+    `apply_mountpoint_overrides` asks for it only when a mountpoint would move a part across the centerline.
+    """
+    cache: Dict[str, Optional[Tuple[float, float]]] = {}
+
+    def lookup(bone_lower: str) -> Optional[Tuple[float, float]]:
+        if bone_lower in cache:
+            return cache[bone_lower]
+        extent = None
+        hit = part_meshes.get(bone_lower)
+        if hit is not None:
+            mset_path, model_name = hit
+            try:
+                mset = parse_mset_bytes(vfs.read_bytes(mset_path), convert_coords=False, max_lod=0)
+                xs = [
+                    m.lods[0].verts[:, 0]
+                    for m in _filter_mset_models(mset.models, target_model_name=model_name)
+                    if m.lods and len(m.lods[0].verts)
+                ]
+                if xs:
+                    extent = (float(min(x.min() for x in xs)), float(max(x.max() for x in xs)))
+            except Exception:
+                extent = None
+        cache[bone_lower] = extent
+        return extent
+
+    return lookup
+
+
 def import_mset_from_vfs(
     vfs: StoVfs,
     resolver: StoMaterialResolver,
@@ -194,6 +225,7 @@ def import_retail_ship(
         skel_bone_names = [b.name for b in skel_data.bones]
         part_bones: List[str] = []
         part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+        part_meshes: Dict[str, Tuple[str, Optional[str]]] = {}
         skinned_bones: set[str] = set()
         for part in parts:
             if part.part_kind != "hull":
@@ -203,6 +235,7 @@ def import_retail_ship(
                 continue
             pbone_l = pbone.lower()
             part_bones.append(pbone_l)
+            part_meshes.setdefault(pbone_l, (part.mset_path, part.model_name or None))
             mset_stem = os.path.basename(part.mset_path).rsplit(".", 1)[0]
             mod_name = part.model_name or mset_stem
             mps = model_headers.get_mountpoints(mod_name, mset_stem)
@@ -217,6 +250,7 @@ def import_retail_ship(
                 part_mountpoints,
                 part_bones=part_bones,
                 skinned_bones=skinned_bones,
+                part_x_extent=_part_x_extent_lookup(vfs, part_meshes),
             )
 
         arm_obj = build_blender_armature(
@@ -368,6 +402,7 @@ def assemble_ship_kit(
             skel_bone_names = [b.name for b in skel_data.bones]
             part_bones: List[str] = []
             part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+            part_meshes: Dict[str, Tuple[str, Optional[str]]] = {}
             skinned_bones: set[str] = set()
             seen_slots: set[str] = set()
             for part_path in parts:
@@ -386,6 +421,7 @@ def assemble_ship_kit(
                 pbone_l = pbone.lower()
                 part_bones.append(pbone_l)
                 mod_name = cgeo.model_name if (cgeo is not None and cgeo.model_name) else stem
+                part_meshes.setdefault(pbone_l, (part_path, cgeo.model_name if cgeo is not None else None))
                 mps = model_headers.get_mountpoints(mod_name, stem)
                 if mps:
                     part_mountpoints[pbone_l] = mps
@@ -398,6 +434,7 @@ def assemble_ship_kit(
                     part_mountpoints,
                     part_bones=part_bones,
                     skinned_bones=skinned_bones,
+                    part_x_extent=_part_x_extent_lookup(vfs, part_meshes),
                 )
 
             arm_obj = build_blender_armature(
@@ -415,21 +452,22 @@ def assemble_ship_kit(
     tex_cache: Dict[object, object] = {}
     all_objs: List[object] = []
 
-    for part_path in parts:
-        slot = _infer_kit_slot(part_path, resolver)
-        sub_col = slot_cols.get(slot)
+    def _slot_collection(slot_name: str):
+        sub_col = slot_cols.get(slot_name)
         if sub_col is None:
-            sub_col = bpy.data.collections.new(name=f"{ship_prefix}_{slot}"[:63])
+            sub_col = bpy.data.collections.new(name=f"{ship_prefix}_{slot_name}"[:63])
             root_col.children.link(sub_col)
-            slot_cols[slot] = sub_col
-            slot_counts[slot] = 0
+            slot_cols[slot_name] = sub_col
+            slot_counts[slot_name] = 0
+        return sub_col
 
-        variant_idx = slot_counts[slot]
+    for part_path in parts:
+        stem = os.path.basename(part_path).rsplit(".", 1)[0]
+        cgeo = resolver._find_cgeo(stem, stem)
+        slot = _infer_kit_slot(part_path, resolver)
         part_bone_name = None
         rest_mat = None
         if arm_obj is not None:
-            stem = os.path.basename(part_path).rsplit(".", 1)[0]
-            cgeo = resolver._find_cgeo(stem, stem)
             raw_bone = cgeo.bone if (cgeo is not None and cgeo.bone) else slot
             part_bone_name = model_headers.resolve_skeleton_bone(raw_bone, skel_bone_lookup.values())
             rest_mat = skel_world_mats.get(part_bone_name.lower()) if part_bone_name else None
@@ -437,7 +475,7 @@ def assemble_ship_kit(
             vfs,
             resolver,
             part_path,
-            collection=sub_col,
+            collection=root_col,
             lod_index=lod_index,
             scale=scale,
             import_materials=import_materials,
@@ -454,22 +492,36 @@ def assemble_ship_kit(
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",
         )
-        if objs:
-            slot_counts[slot] += 1
-            if arm_obj is not None:
-                for obj in objs:
-                    if getattr(obj, "vertex_groups", None) and len(obj.vertex_groups) > 0:
-                        attach_armature_modifier(obj, arm_obj, rest_matrix=rest_mat)
-                    else:
-                        bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
-            if hide_alternate_variants and variant_idx > 0:
-                for obj in objs:
-                    try:
-                        obj.hide_viewport = True
-                        obj.hide_render = True
-                    except AttributeError:
-                        pass
-            all_objs.extend(objs)
+        if not objs:
+            continue
+
+        # An .mset with no Costumegeometry record that holds several models is not one kit piece: it is a
+        # bundle of every piece (Ship_Rmn_Re3v_Type2_Current) or a ground-scale / destroyed set. Shown, it
+        # overlaps the kit, so it is kept apart and hidden like an alternate variant.
+        prebuilt = cgeo is None and len(objs) > 1
+        if prebuilt:
+            slot = "Prebuilt"
+        sub_col = _slot_collection(slot)
+        for obj in objs:
+            root_col.objects.unlink(obj)
+            sub_col.objects.link(obj)
+        variant_idx = slot_counts[slot]
+        slot_counts[slot] += 1
+
+        if arm_obj is not None:
+            for obj in objs:
+                if getattr(obj, "vertex_groups", None) and len(obj.vertex_groups) > 0:
+                    attach_armature_modifier(obj, arm_obj, rest_matrix=rest_mat)
+                else:
+                    bind_rigid_mesh_to_bone(obj, arm_obj, part_bone_name or "Hull", rest_mat)
+        if hide_alternate_variants and (variant_idx > 0 or prebuilt):
+            for obj in objs:
+                try:
+                    obj.hide_viewport = True
+                    obj.hide_render = True
+                except AttributeError:
+                    pass
+        all_objs.extend(objs)
 
     if arm_obj is not None and import_animations and skel_match:
         import_animations_for_armature(vfs, arm_obj, skel_data, skel_match, scale=scale)

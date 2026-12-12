@@ -10,7 +10,8 @@ from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.materials import StoMaterialResolver
 from STO_Blender.core.modelheaders import StoModelHeaders
 from STO_Blender.core.ships import StoShipCatalog
-from STO_Blender.core.skel import apply_mountpoint_overrides, parse_skel_bytes
+from STO_Blender.core.mset import parse_mset_bytes
+from STO_Blender.core.skel import _mountpoint_side_swapped, apply_mountpoint_overrides, parse_skel_bytes
 
 PIGGS_DIR = autodetect_piggs_dir()
 
@@ -145,6 +146,7 @@ def _assemble_overridden_skel(vfs: StoVfs, cat: StoShipCatalog, mh: StoModelHead
     bnames = [b.name for b in skel.bones]
     part_bones = []
     part_mps = {}
+    part_meshes = {}
     skinned = set()
     for p in parts:
         if p.part_kind != "hull":
@@ -154,6 +156,7 @@ def _assemble_overridden_skel(vfs: StoVfs, cat: StoShipCatalog, mh: StoModelHead
             continue
         pbl = pb.lower()
         part_bones.append(pbl)
+        part_meshes.setdefault(pbl, (p.mset_path, p.model_name))
         stem = os.path.basename(p.mset_path).rsplit(".", 1)[0]
         mod = p.model_name or stem
         mps = mh.get_mountpoints(mod, stem)
@@ -162,7 +165,16 @@ def _assemble_overridden_skel(vfs: StoVfs, cat: StoShipCatalog, mh: StoModelHead
         sb = mh.get_bone_names(mod, stem)
         if sb and len(sb) > 1:
             skinned.update(bn.lower() for bn in sb[1:])
-    overridden = apply_mountpoint_overrides(skel, part_mps, part_bones=part_bones, skinned_bones=skinned)
+    def part_x_extent(bone_lower):
+        mset_path, model_name = part_meshes[bone_lower]
+        mset = parse_mset_bytes(vfs.read_bytes(mset_path), convert_coords=False, max_lod=0)
+        model = next(m for m in mset.models if m.name.lower() == model_name.lower())
+        xs = model.lods[0].verts[:, 0]
+        return float(xs.min()), float(xs.max())
+
+    overridden = apply_mountpoint_overrides(
+        skel, part_mps, part_bones=part_bones, skinned_bones=skinned, part_x_extent=part_x_extent
+    )
     return parts, skel_path, skel, overridden
 
 
@@ -246,7 +258,33 @@ def test_mountpoint_alignment_and_winpod_decal_fixes():
         for bn in ("saucer", "missionpod", "stanchionlt", "nacellel", "nacellert"):
             assert bau_w_ov[bn] == pytest.approx(bau_w_raw[bn], abs=1e-3)
 
+        # 5. Daeinos (Re3v): every hull names `naceller` at x = -9.64, where the skeleton has Basenacellel.
+        #    The right nacelle mesh reaches outboard (+x), so it stays on the right instead of facing inward.
+        #    Fc34's pylons and nacelles also cross the centerline, but their meshes stay on their side.
+        for cid in ("Ship_Rmn_Re3v_Type1", "Ship_Rmn_Re3v_Type2", "Ship_Rmn_Re3v_Type3"):
+            _re_parts, _re_sp, _re_raw, re_ov = _assemble_overridden_skel(vfs, cat, mh, cid)
+            re_world = _world_positions(re_ov)
+            assert re_world["naceller"][0] == pytest.approx(9.645, abs=1e-2)
+            assert re_world["nacellel"][0] == pytest.approx(-9.645, abs=1e-2)
+        _fc34_parts, _fc34_sp, _fc34_raw, fc34_ov = _assemble_overridden_skel(vfs, cat, mh, "Ship_Fed_Fc34_Type1")
+        fc34_world = _world_positions(fc34_ov)
+        assert fc34_world["naceller"][0] == pytest.approx(-3.04, abs=2e-2)
+        assert fc34_world["nacellel"][0] == pytest.approx(3.04, abs=2e-2)
+
         for opaque_mat in ("Ship_Rmn_Mat_Type4", "Ship_Mat_Fed_Odyssey_Type1", "Ship_Mat_Bau_Baud1_Type1"):
             assert res.resolve_material(opaque_mat).is_transparent is False
     finally:
         vfs.close()
+
+
+def test_mountpoint_side_swap_rule():
+    # One-sided right part (Re3v NacelleR, local x 0.17..3.11) moved to x = -9.64: wholly on the left.
+    assert _mountpoint_side_swapped(-9.64, (0.17, 3.11)) is True
+    assert _mountpoint_side_swapped(9.64, (-3.11, -0.17)) is True
+    # Fc34 nacelle: crosses the centerline, but its mesh (local 6.13..6.66) still lands on the right.
+    assert _mountpoint_side_swapped(-3.04, (6.13, 6.66)) is False
+    # Ris_Sc1 pylon: mesh straddles the centerline after the move, so the mountpoint stands.
+    assert _mountpoint_side_swapped(-0.23, (-0.04, 5.05)) is False
+    # Symmetric meshes (Ex3s1 nacelles) and unknown extents say nothing about their side.
+    assert _mountpoint_side_swapped(4.72, (-0.72, 0.72)) is False
+    assert _mountpoint_side_swapped(-9.64, None) is False

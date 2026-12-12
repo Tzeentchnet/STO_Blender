@@ -76,6 +76,8 @@ Modular ship parts (saucer, nacelles, pylons, …) can move attachment points. `
 
 Part bones are processed in skeleton order, so overrides higher in the hierarchy are applied first.
 
+**Swapped sides.** Some hulls label a side mountpoint with the wrong side: every Re3v (Daeinos) hull puts `naceller` at x = −9.64, where the skeleton has `Basenacellel`. When a mountpoint would move a part bone across the centerline, the assemblers pass `part_x_extent`, which reads that part's LOD0 mesh x range in its bone space. If the mesh lies on one side of its bone (the Re3v right nacelle spans x 0.17 to 3.11) and the move would put all of it on the other side of the ship, the mountpoint's x is mirrored. Other moves across the centerline stand: Fc34 and Ris_Sc1 pylons cross it but their meshes stay on their side, and a symmetric mesh does not show which side it belongs to. Of the 2,508 retail ships, only the five Re3v costumes change.
+
 ## Not implemented
 
 The header `version`, `unk1` and `unk2` fields, and the per-bone flag bits other than 0 and 1, are not used. See the [Roadmap](../ROADMAP.md#skeletons--animation-skel--atrk).
