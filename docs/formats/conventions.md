@@ -46,6 +46,7 @@ Blender (x, y, z) = Cryptic (x, -z, y)
 | Quaternions | Cryptic stores the **conjugate** `(x, y, z, w)`. The Blender quaternion is `(w, -x, z, -y)`, normalized. | `_cryptic_quat_to_blender`, `_convert_quat_array` |
 | Scale vectors (animation) | `(sx, sy, sz) → (sx, sz, sy)` | `_convert_scale_array` |
 | Objlib transforms | Pitch/Yaw/Roll in radians, `R = Ry(yaw) · Rx(pitch) · Rz(roll)`, then basis-changed with `B = [[1,0,0],[0,0,-1],[0,1,0]]`: `R_blender = B · R · Bᵀ`. Scale components map `(sx, sz, sy)`. | `cryptic_trs_to_blender_matrix_4x4` in [`prop_assembler.py`](../../blender_io/prop_assembler.py) |
+| FX keyframe transforms (`Dynfx.Bin`) | Position as positions; `Orientation` as quaternions (conjugate, normalized, `w ≥ 0`); `Scale` `(sx, sz, sy)`. Each FX is `T · R · S`, and a chain composes outermost first. | `fx_placement_matrix` in [`ship_assembler.py`](../../blender_io/ship_assembler.py); see [Dynfx.Bin](bin-databases.md#fx-placement-position-rotation-scale) |
 | UVs | `v → 1 - v` (Cryptic UV origin is top-left) | `_parse_lod` in [`mset.py`](../../core/mset.py) |
 | Image rows | Decoded top-down, flipped to bottom-up for Blender | `create_blender_image` |
 

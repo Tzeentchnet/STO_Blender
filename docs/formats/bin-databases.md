@@ -329,11 +329,51 @@ Starting from the costume skeleton's FX list ([Costumeskeleton.Bin](#costumeskel
 | `Ship_Aetb1_Skeleton` | `Cfx_Ship_Aetb1_Costume_Squares` | `Ship_Aet_Aetb1_Squares` → `Missionpod` |
 | `Ship_Aetsb1_Skeleton` | `Cfx_Ship_Aetsb1_Costume_Diamonds` | `Ship_Aet_Aetsb1_Diamonds` → `Missionpod` |
 
-**Placement:** an FX can also move what it spawns. Its first keyframe sets `Position`, `Scale` and `Orientation`. `StoFxCostumeIndex.fx_transform` reads that keyframe from the record's packed bits (`get_record_bits`). The keyframe struct's columns come from the client's ParseTable: `Position` (3), `DrawOffset` (3), `Velocity` (3), `Scale` (3), …, `Orientation` (4), …, `SplatProjectionOrientation` (4). All of them are floats. Each one is stored as a sparse array: per present element there is 1 bit, a packed (1) index step and an f32, and a 0 bit ends the array. After each field come a "more" bit and a packed (2) column step. The root FX struct is laid out at runtime, so the decoder does not look for the keyframe at a fixed offset. It tries every bit offset and column, and takes the first parse that decodes a unit quaternion and has finite, non-zero fields. The quaternion is stored conjugated, like skeleton rotations (`_cryptic_quat_to_blender`).
-
-The transforms compose from the outermost FX inward. An FX that names a bone starts a new chain at that bone, so a parent's transform does not carry over to it. On the Dreadnought, `C_` FX turn a spinner to face its corner, and the `P_` FX that spawns it then offsets and tilts it. For example, `Fxspinnertop` gets a 30° tilt, and `Fxspinnercornertr` gets a 90° turn from its `C_` FX and a further 60° turn from its `P_` FX. Without these transforms the spinners would stand upright and cut through the hull. The importer applies the chain as the sub-skeleton's rest offset (`fx_placement_matrix`).
-
 The spawned costumes are object costumes (`CostumeType` 5) on the `Core_Uberobject` skeleton. Their parts sit on sub-skeleton bones (`Core_Uberobject.Head`), and their meshes are skinned to its `Hips` / `Waist` / `Chest` / `Head`. The importer builds that skeleton, bone-parents it to the ship bone so the ship's own bone animation (scale included) carries it, and plays the costume's clip in a loop. Kits leave out the static copies of those models (the `.mset`s of the Dreadnought's triangles, the Nirvana's mission pod): the ships' own costumes do not wear them.
+
+### FX placement (position, rotation, scale)
+
+An FX can also move what it spawns. Its first keyframe can set `Position`, `Scale` and `Orientation`, and the spawned costume (or child FX) is placed by them. `StoFxCostumeIndex.fx_transform(fx)` returns them as an `FxTransform` (`position` (x, y, z), `scale` (x, y, z), `orientation` quaternion (x, y, z, w)), all in Cryptic axes. An FX that sets none returns identity.
+
+**Keyframe layout.** The keyframe struct's columns come from the client's ParseTable (`_KEYFRAME_COLS` in [`fx_costumes.py`](../../core/fx_costumes.py)): `Position` (3), `DrawOffset` (3), `Velocity` (3), `Scale` (3), `HSVShift`, `TexOffset`, `TexScale`, `Color`, `Alpha`, `Drag`, `TightenUp`, `Gravity`, `Orientation` (4), …, `SplatProjectionOrientation` (4). All are `f32`. A fixed array is written sparse: for each element present, a `1` bit, a `packed(1)` index step and the `f32`; a `0` bit ends the array. A single float is a bare `f32`. Each field is followed by a "more" bit and, if set, a `packed(2)` column step to the next field.
+
+**Finding the keyframe.** The FX record's root struct is assembled at run time, not from a static table, so the keyframe is not at a known offset. `decode_fx_keyframe` reads the record's packed bits (`get_record_bits`) from every bit offset and column. A read counts only if all of these hold:
+
+- every field holds a non-default value (two `0` bits are not a keyframe),
+- every value is finite, at most 1e5 in size, and either zero or at least 1e-12 (denormal-size values are bit noise),
+- no `Scale` component is zero,
+- every quaternion column is unit length (within 2e-3),
+- at least one quaternion column is present, and the struct ends there.
+
+The quaternion test is what makes this reliable. Every keyframe the client writes has one: `Orientation` if set, and `SplatProjectionOrientation` (0, 0, 0, -1) always. Random bits almost never decode to a unit quaternion. Without that test, a stray float early in the record read as `Position` (0, 0, -272). The earliest read wins: later reads end at the same bit but see only a tail of the fields, and if they start inside the first array, they shift its indices.
+
+**Rotation convention.** `Orientation` is stored like skeleton rotations: the **conjugate** quaternion, in Y-up axes. The decoder normalizes it and flips its sign if needed so that `w ≥ 0` (q and -q are the same rotation, and identity then compares equal). The importer converts it with `_cryptic_quat_to_blender`, giving Blender `(w, -x, z, -y)`, as for bones ([Conventions](conventions.md#coordinate-system)). Authored values keep float noise: the bottom spinner's `w` is stored as -8e-08.
+
+**Composition.** Each FX's transform is translate, then rotate, then scale, in its parent's space. Along a chain they compose from the outermost FX inward:
+
+```
+M = M(outer FX) · … · M(inner FX)
+M(FX) = T(position) · R(orientation) · S(scale)
+```
+
+The chain starts at the FX that names the attach bone. An FX that names a bone resets the chain, so the transforms of the FX above it do not carry over. Its own transform then comes first. An FX that names no bone (`ParentFX`) adds its transform to its parent's chain. `ShipFxCostume.transforms` holds the chain for each spawned costume.
+
+The importer turns the chain into one matrix (`fx_placement_matrix` in [`ship_assembler.py`](../../blender_io/ship_assembler.py)). There, position converts as `(x, -z, y)` times the import scale, the quaternion as above, and scale as `(sx, sz, sy)`. That matrix becomes the spawned costume's sub-skeleton `matrix_basis`. The sub-skeleton is bone-parented to the attach bone, so the offset is in the bone's space and follows its animation, scale included. The Dreadnought's FX bones have identity rest rotation, so the keyframe is the whole orientation.
+
+**Decoded values.** The Dreadnought's spinners have these values, as stored (conjugate, Cryptic axes). The rows are the FX under `Cfx_Ship_Aetherian_Costume_Spinners`, shortened to `C_…` / `P_…`. That root FX sets no transform. `C_` FX name the bone. `P_` FX name `Spawnfx` and the costume (`Ship_Aet_Aetd1_Triangles_Corner` or `_Top`).
+
+| Bone | FX chain | Position | Scale | Orientation (x, y, z, w) | Result |
+|---|---|---|---|---|---|
+| `Fxspinnercornertl` | `C_…_Corner_Tl` | | | identity | |
+| | `P_…_Corner_Tl` | (0, 0, -1) | (0.9, 1, 1) | (0, 0, -0.7071, 0.7071) | 90° about Z: on its side |
+| `Fxspinnercornertr` | `C_…_Corner_Tr` | | | (0, 0, 0.7071, 0.7071) | 90° about Z |
+| | `P_…_Corner_Tr` | (-1, 0, -0.6) | | (0, -0.5, 0, 0.866) | then 60° about Y |
+| `Fxspinnercornertf` | `C_…_Corner_Tf` | | | (-0.7071, 0, 0, 0.7071) | 90° about X |
+| | `P_…_Corner_Tf` | (0.75, 0, -0.65) | | (0, 0.2588, 0, 0.9659) | then 30° about Y |
+| `Fxspinnertop` | `P_…_Top` | | | (0, 0.2588, 0, 0.9659) | 30° about Y: fits the triangular opening |
+| `Fxspinnerbottom` | `P_…_Bottom` | (-0.7, 0, -0.75) | | (-0.2588, 0, -0.9659, 0) | 180° about an axis 15° off Z: upside down |
+
+Blank cells are defaults: position 0, scale 1. Every corner spinner then points outward from the hull. The other two Aetherian ships have no rotations. The Nirvana's squares attach with identity transforms. The station's diamonds are scaled (0.9, 0.7, 0.9) by `Animfx_Sto_Aetsb1_Diamonds`, so they are flattened on the up axis. Without these transforms the spinners would stand upright and cut through the hull. Decoding takes about 0.05 s per FX, and the result is cached.
 
 ## Dynanimchart.Bin
 
