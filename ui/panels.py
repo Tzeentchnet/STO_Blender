@@ -14,7 +14,7 @@ from bpy.props import (
 )
 from bpy.types import Panel, PropertyGroup, UIList
 
-from ..blender_io.ship_skins import KIT_SKIN_ACTIVE_KEY, kit_collection_of, kit_skin_list
+from ..blender_io.ship_skins import KIT_SKIN_ACTIVE_KEY, kit_collection_of, kit_skin_list, vanity_shield_of
 from .operators import sync_browser_list
 from .preferences import draw_required_only_warning, get_vfs
 
@@ -572,6 +572,19 @@ class STO_PT_ship_skin(Panel):
         row.operator("sto.cycle_ship_skin", text="", icon="TRIA_RIGHT").step = 1
         presets = sum(1 for k, _l, _d in skins if k.startswith("preset:"))
         layout.label(text=f"{len(skins)} skins ({presets} presets, {len(skins) - presets} hull materials)", icon="INFO")
+
+        layout.separator()
+        layout.label(text="Vanity Shield", icon="MATSHADERBALL")
+        vanity = vanity_shield_of(col)
+        row = layout.row(align=True)
+        row.operator("sto.cycle_vanity_shield", text="", icon="TRIA_LEFT").step = -1
+        row.operator("sto.set_vanity_shield", text=vanity.get("label", vanity["material"]) if vanity else "None")
+        row.operator("sto.cycle_vanity_shield", text="", icon="TRIA_RIGHT").step = 1
+        if vanity:
+            clear = row.row(align=True)
+            clear.operator_context = "EXEC_DEFAULT"  # take it off directly, without the search popup
+            clear.operator("sto.set_vanity_shield", text="", icon="X").shield = "NONE"
+        layout.operator("sto.export_vanity_preview", text="Export Vanity Shield Preview...", icon="RENDER_STILL")
 
 
 _CLASSES = (

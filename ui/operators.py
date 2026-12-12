@@ -9,7 +9,7 @@ from typing import Dict
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Operator
-from bpy_extras.io_utils import ImportHelper
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from ..blender_io.anim_builder import build_blender_action
 from ..blender_io.armature_builder import build_blender_armature
@@ -18,7 +18,16 @@ from ..blender_io.mesh_builder import create_mesh_object
 from ..blender_io.prop_assembler import import_prop
 from ..core.props import ObjlibTreeStats
 from ..blender_io.ship_assembler import assemble_ship_kit, import_mset_from_vfs, import_retail_ship
-from ..blender_io.ship_skins import KIT_SKIN_ACTIVE_KEY, apply_kit_skin, kit_collection_of, kit_skin_list
+from ..blender_io.ship_skins import (
+    KIT_SKIN_ACTIVE_KEY,
+    VANITY_KEY,
+    active_skin_id,
+    apply_kit_skin,
+    apply_vanity_shield,
+    kit_collection_of,
+    kit_skin_list,
+    vanity_shield_of,
+)
 from ..blender_io.texture_loader import create_blender_image, load_vfs_texture
 from ..blender_io.zone_assembler import import_zone
 from ..core.atrk import AtrkCompressedError, parse_atrk_bytes, parse_atrk_file
@@ -38,6 +47,7 @@ from .preferences import (
     get_ship_catalog,
     get_vfs,
     get_zone_catalog,
+    peek_ship_catalog,
 )
 
 
@@ -648,6 +658,256 @@ class STO_OT_cycle_ship_skin(Operator):
         return bpy.ops.sto.set_ship_skin(skin=keys[(i + self.step) % len(keys)])
 
 
+_vanity_items_cache: list = []
+
+
+def _vanity_shield_items(_self, _context):
+    items = [("NONE", "No Vanity Shield", "The ship's own skin", "BLANK1", 0)]
+    catalog = peek_ship_catalog()
+    if catalog is not None:
+        for i, sh in enumerate(catalog.vanity_shields(), start=1):
+            items.append((sh.shield_id, sh.label, sh.description, "MATSHADERBALL", i))
+    _vanity_items_cache[:] = items
+    return _vanity_items_cache
+
+
+def _skin_session(op, context):
+    """`(vfs, resolver, catalog, crunch_exe)` for rebuilding materials, or None after reporting why."""
+    vfs = get_vfs()
+    resolver = get_resolver()
+    catalog = get_ship_catalog()
+    if vfs is None or resolver is None or catalog is None:
+        op.report({"ERROR"}, "Vanity shields are read from the STO archives: load them first (Refresh Index)")
+        return None
+    _apply_material_options(context, resolver, context.scene.sto_importer)
+    prefs = get_addon_prefs(context)
+    return vfs, resolver, catalog, (prefs.crunch_exe_path if prefs else "") or None
+
+
+class STO_OT_set_vanity_shield(Operator):
+    """Show the selected assembled ship or ship kit with a vanity shield's hull material, over its current
+    skin, as the game does while the shield is equipped (windows, decals and glass keep their own)"""
+
+    bl_idname = "sto.set_vanity_shield"
+    bl_label = "Set Vanity Shield"
+    bl_options = {"REGISTER", "UNDO"}
+    bl_property = "shield"
+
+    shield: EnumProperty(name="Vanity Shield", items=_vanity_shield_items)
+
+    @classmethod
+    def poll(cls, context):
+        return kit_collection_of(context.active_object) is not None
+
+    def invoke(self, context, _event):
+        if get_ship_catalog() is None:  # loads the archives, so the search lists the shields
+            self.report({"ERROR"}, "Vanity shields are read from the STO archives: load them first (Refresh Index)")
+            return {"CANCELLED"}
+        context.window_manager.invoke_search_popup(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        col = kit_collection_of(context.active_object)
+        session = _skin_session(self, context) if col is not None else None
+        if session is None:
+            return {"CANCELLED"}
+        vfs, resolver, catalog, crunch_exe = session
+        shield = None if self.shield == "NONE" else catalog.get_vanity_shield(self.shield)
+        if self.shield != "NONE" and shield is None:
+            self.report({"ERROR"}, f"Unknown vanity shield '{self.shield}'")
+            return {"CANCELLED"}
+        t0 = time.perf_counter()
+        try:
+            changed = apply_vanity_shield(col, shield, vfs, resolver, crunch_exe=crunch_exe)
+        except Exception as exc:  # noqa: BLE001 - reported to the user
+            import traceback
+
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Vanity shield failed: {exc}")
+            return {"CANCELLED"}
+        label = shield.label if shield is not None else "No Vanity Shield"
+        self.report({"INFO"}, f"{col.name}: {label} ({changed} parts, {time.perf_counter() - t0:.1f}s)")
+        return {"FINISHED"}
+
+
+class STO_OT_cycle_vanity_shield(Operator):
+    """Step to the previous / next vanity shield on the selected assembled ship or ship kit"""
+
+    bl_idname = "sto.cycle_vanity_shield"
+    bl_label = "Cycle Vanity Shield"
+    bl_options = {"REGISTER", "UNDO"}
+
+    step: IntProperty(default=1)
+
+    @classmethod
+    def poll(cls, context):
+        return kit_collection_of(context.active_object) is not None
+
+    def execute(self, context):
+        col = kit_collection_of(context.active_object)
+        catalog = get_ship_catalog()
+        if catalog is None:
+            self.report({"ERROR"}, "Vanity shields are read from the STO archives: load them first (Refresh Index)")
+            return {"CANCELLED"}
+        keys = ["NONE"] + [sh.shield_id for sh in catalog.vanity_shields()]
+        cur = (vanity_shield_of(col) or {}).get("id", "NONE")
+        i = keys.index(cur) if cur in keys else 0
+        return bpy.ops.sto.set_vanity_shield(shield=keys[(i + self.step) % len(keys)])
+
+
+class STO_OT_export_vanity_preview(Operator, ExportHelper):
+    """Render the selected assembled ship or ship kit in every vanity shield and save one labelled grid
+    image (rendered in a temporary scene: the scene's camera, lights and settings are left alone)"""
+
+    bl_idname = "sto.export_vanity_preview"
+    bl_label = "Export Vanity Shield Preview"
+    bl_options = {"REGISTER"}
+
+    filename_ext = ".png"
+    filter_glob: StringProperty(default="*.png", options={"HIDDEN"})
+
+    view: EnumProperty(
+        name="View",
+        items=[
+            ("FRONT_LEFT", "Front Left", "Three-quarter view from the front left, above"),
+            ("FRONT_RIGHT", "Front Right", "Three-quarter view from the front right, above"),
+            ("REAR_LEFT", "Rear Left", "Three-quarter view from the rear left, above"),
+            ("REAR_RIGHT", "Rear Right", "Three-quarter view from the rear right, above"),
+            ("FRONT", "Front", "From the front, slightly above"),
+            ("SIDE", "Side", "From the left side"),
+            ("TOP", "Top", "From above"),
+            ("SCENE", "Scene Camera", "The scene's active camera, as it is placed"),
+        ],
+        default="FRONT_LEFT",
+    )
+    zoom: FloatProperty(name="Zoom", default=1.0, min=0.3, max=4.0, description="Above 1 frames the ship tighter")
+    tile_width: IntProperty(name="Tile Width", default=600, min=64, max=4096, subtype="PIXEL")
+    tile_height: IntProperty(name="Tile Height", default=400, min=64, max=4096, subtype="PIXEL")
+    columns: IntProperty(name="Columns", default=8, min=1, max=32)
+    include_none: BoolProperty(name="Include No Vanity Shield", default=True, description="Lead with the ship as it is")
+    labels: BoolProperty(name="Labels", default=True, description="Write each shield's name in its tile")
+    font_path: StringProperty(name="Label Font", default="", subtype="FILE_PATH", description="A font file (default: Blender's)")
+    name_filter: StringProperty(name="Only Names With", default="", description="Render only shields whose name contains this")
+    engine: EnumProperty(
+        name="Engine",
+        items=[
+            ("EEVEE", "EEVEE", "Fast"),
+            ("CYCLES", "Cycles", "Path traced (slow for a full sheet)"),
+            ("SCENE", "Scene Engine", "The scene's render engine and samples"),
+        ],
+        default="EEVEE",
+    )
+    samples: IntProperty(name="Samples", default=32, min=1, max=4096)
+    transparent: BoolProperty(name="Transparent Background", default=False)
+    keep_tiles: BoolProperty(name="Keep Tiles", default=False, description="Also keep each tile as a PNG, in a folder next to the sheet")
+
+    @classmethod
+    def poll(cls, context):
+        return kit_collection_of(context.active_object) is not None
+
+    def invoke(self, context, event):
+        col = kit_collection_of(context.active_object)
+        if not self.filepath and col is not None:
+            base = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.path.expanduser("~")
+            clean = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in col.name)
+            self.filepath = os.path.join(base, f"{clean}_vanity_shields.png")
+        return ExportHelper.invoke(self, context, event)
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.use_property_split = True
+        col = layout.column()
+        col.prop(self, "view")
+        sub = col.row()
+        sub.active = self.view != "SCENE"
+        sub.prop(self, "zoom")
+        col.prop(self, "tile_width")
+        col.prop(self, "tile_height")
+        col.prop(self, "columns")
+        col.prop(self, "include_none")
+        col.prop(self, "name_filter")
+        col.separator()
+        col.prop(self, "labels")
+        sub = col.row()
+        sub.active = self.labels
+        sub.prop(self, "font_path")
+        col.separator()
+        col.prop(self, "engine")
+        sub = col.row()
+        sub.active = self.engine != "SCENE"
+        sub.prop(self, "samples")
+        col.prop(self, "transparent")
+        col.prop(self, "keep_tiles")
+
+    def execute(self, context):
+        col = kit_collection_of(context.active_object)
+        session = _skin_session(self, context) if col is not None else None
+        if session is None:
+            return {"CANCELLED"}
+        vfs, resolver, catalog, crunch_exe = session
+        if self.view == "SCENE" and context.scene.camera is None:
+            self.report({"ERROR"}, "The scene has no active camera: pick another view")
+            return {"CANCELLED"}
+        needle = self.name_filter.strip().lower()
+        shields = [sh for sh in catalog.vanity_shields() if not needle or needle in sh.label.lower()]
+        if not shields and not self.include_none:
+            self.report({"ERROR"}, f"No vanity shield matches '{self.name_filter}'")
+            return {"CANCELLED"}
+
+        from ..blender_io.vanity_preview import PreviewOptions, render_vanity_preview
+
+        own_raw = col.get(VANITY_KEY, "")  # the ship's own vanity shield, put back afterwards
+
+        def apply(shield):
+            apply_vanity_shield(col, shield, vfs, resolver, crunch_exe=crunch_exe)
+
+        def restore():
+            if own_raw:
+                col[VANITY_KEY] = own_raw
+            elif VANITY_KEY in col:
+                del col[VANITY_KEY]
+            apply_kit_skin(col, active_skin_id(col), vfs, resolver, crunch_exe=crunch_exe)
+
+        opts = PreviewOptions(
+            tile_width=self.tile_width,
+            tile_height=self.tile_height,
+            columns=self.columns,
+            include_none=self.include_none,
+            labels=self.labels,
+            view=self.view,
+            zoom=self.zoom,
+            engine=self.engine,
+            samples=self.samples,
+            transparent=self.transparent,
+            font_path=bpy.path.abspath(self.font_path) if self.font_path else "",
+            keep_tiles=self.keep_tiles,
+        )
+        wm = context.window_manager
+        total = len(shields) + int(self.include_none)
+        wm.progress_begin(0, total)
+        t0 = time.perf_counter()
+
+        def progress(i, n, label):
+            wm.progress_update(i)
+            print(f"[STO] vanity preview {i + 1}/{n}: {label}")
+
+        try:
+            count, failed = render_vanity_preview(context, col, shields, apply, restore, self.filepath, opts, progress)
+        except Exception as exc:  # noqa: BLE001 - reported to the user
+            import traceback
+
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Vanity preview failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            wm.progress_end()
+        msg = f"Saved {count} tiles to {bpy.path.abspath(self.filepath)} ({time.perf_counter() - t0:.0f}s)"
+        if failed:
+            msg += f"; {len(failed)} failed: {', '.join(failed[:5])}"
+        self.report({"WARNING"} if failed else {"INFO"}, msg)
+        return {"FINISHED"}
+
+
 class STO_OT_import_character(Operator):
     bl_idname = "sto.import_character"
     bl_label = "Import Assembled Character"
@@ -1138,6 +1398,9 @@ _CLASSES = (
     STO_OT_import_ship_kit,
     STO_OT_set_ship_skin,
     STO_OT_cycle_ship_skin,
+    STO_OT_set_vanity_shield,
+    STO_OT_cycle_vanity_shield,
+    STO_OT_export_vanity_preview,
     STO_OT_import_character,
     STO_OT_import_prop,
     STO_OT_import_zone,

@@ -16,6 +16,7 @@ from .materials import CostumeGeoRecord, StoMaterialResolver
 from .modelheaders import StoModelHeaders
 from .mset import parse_mset_bytes
 from .player_costume import decode_costume
+from .vanity_shields import StoVanityShieldIndex, VanityShield
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
 _SHIP_WIDE_MOUNTPOINTS = ("shipcenter", "shipwidefx")
@@ -205,6 +206,7 @@ class StoShipCatalog:
         self._skel_resolve_cache: Dict[Tuple[str, str], Optional[str]] = {}
         self._fx_index: Optional[StoFxCostumeIndex] = None
         self._costume_names: Optional[Dict[str, str]] = None  # lowercase -> Playercostume.Bin record name
+        self._vanity_index: Optional[StoVanityShieldIndex] = None
         self._loaded = False
 
     def ensure_loaded(self) -> None:
@@ -212,7 +214,7 @@ class StoShipCatalog:
             return
         self._loaded = True
         self.resolver.ensure_loaded()
-        transient = ("_skel_resolve_cache", "_kit_by_key", "_fx_index", "_costume_names")
+        transient = ("_skel_resolve_cache", "_kit_by_key", "_fx_index", "_costume_names", "_vanity_index")
         if restore_catalog_state(self, "ships", transient=transient):
             self._load_player_costumes()
             self._index_kits()
@@ -696,6 +698,21 @@ class StoShipCatalog:
             clip = self._find_clip(move, skel_path) if move else None
             out.append(ShipFxCostume(att.costume_id, att.bone, skel_path, parts, clip, att.transforms))
         return out
+
+    def _vanity(self) -> StoVanityShieldIndex:
+        if self._vanity_index is None:
+            if self._fx_index is None:
+                self._fx_index = StoFxCostumeIndex(self.vfs)
+            self._vanity_index = StoVanityShieldIndex(self._fx_index.fx_bin(), self.resolver.has_material_def)
+        return self._vanity_index
+
+    def vanity_shields(self) -> List[VanityShield]:
+        """Every vanity shield hull look (see `core/vanity_shields.py`), sorted by label."""
+        return self._vanity().shields()
+
+    def get_vanity_shield(self, shield_id: str) -> Optional[VanityShield]:
+        """A vanity shield by its id or any FX that gives its look, or None."""
+        return self._vanity().get(shield_id)
 
     def _find_clip(self, move: str, skel_path: str) -> Optional[str]:
         """The .atrk a chart move plays: the skeleton's clip of that name, else any clip of that name."""

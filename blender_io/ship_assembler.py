@@ -31,7 +31,7 @@ from .armature_builder import (
 )
 from .material_builder import resolve_and_build_materials
 from .mesh_builder import create_mesh_object
-from .ship_skins import PART_MSET_KEY, PART_STYLE_KEY, record_kit_skins, tag_part_object
+from .ship_skins import PART_BONE_KEY, PART_MSET_KEY, PART_STYLE_KEY, record_kit_skins, tag_part_object
 
 FX_COSTUME_KEY = "sto_fx_costume"  # set on the armatures and meshes of a costume an FX spawns on the ship
 
@@ -329,6 +329,7 @@ def import_retail_ship(
         )
         for obj in objs:
             obj[PART_STYLE_KEY] = part.cgeo_name.lower()  # skins restyle retail parts by Costumegeometry name
+            obj[PART_BONE_KEY] = part.bone  # vanity shields re-skin the parts on the bones they list
         if arm_obj is not None and objs:
             for obj in objs:
                 if getattr(obj, "vertex_groups", None) and len(obj.vertex_groups) > 0:
@@ -744,6 +745,8 @@ def assemble_ship_kit(
         for obj in objs:
             root_col.objects.unlink(obj)
             sub_col.objects.link(obj)
+            if cgeo is not None and cgeo.bone:
+                obj[PART_BONE_KEY] = cgeo.bone  # vanity shields re-skin the parts on the bones they list
         variant_idx = slot_counts[slot]
         slot_counts[slot] += 1
 

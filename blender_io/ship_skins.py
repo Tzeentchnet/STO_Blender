@@ -6,6 +6,10 @@ under `sto_kit_skins`, and the active one under `sto_kit_skin`. Each imported pa
 path, model name and material slot names, so a skin's materials can be rebuilt for it later. A kit's
 preset skin also records the parts its costume wears (`ShipKitSkin.parts`): applying it shows those and
 hides the kit's others. Geometry, armature and animation are untouched.
+
+A vanity shield (`core/vanity_shields.py`) is a layer on top of the skin, as in game: the collection keeps
+it under `sto_vanity_shield`, and every skin applied while it is set gives its material to the parts on the
+bones it lists. Each part keeps its costume bone under `sto_costume_bone` for this.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from ..core.hogg import StoVfs
 from ..core.materials import StoMaterialResolver
 from ..core.ships import ShipKitSkin, ShipPartSpec
+from ..core.vanity_shields import VanityShield, costume_bone_key
 from .material_builder import resolve_and_build_materials
 
 KIT_SKINS_KEY = "sto_kit_skins"
@@ -25,6 +30,8 @@ PART_MSET_KEY = "sto_mset_path"
 PART_MODEL_KEY = "sto_model_name"
 PART_SLOTS_KEY = "sto_slot_materials"
 PART_STYLE_KEY = "sto_style_key"  # set on retail ship parts: their Costumegeometry name; kit parts use the path
+PART_BONE_KEY = "sto_costume_bone"  # the part's costume bone ("Fc4_Saucer"), which vanity shields select by
+VANITY_KEY = "sto_vanity_shield"  # JSON {"id", "label", "material", "bones"} of the collection's vanity shield
 
 _parsed_cache: Dict[str, Tuple[str, dict]] = {}
 
@@ -104,6 +111,42 @@ def kit_skin_list(collection) -> List[Tuple[str, str, str]]:
     return [(s["id"], s.get("label", s["id"]), s.get("desc", "")) for s in _decoded(collection).get("skins", ())]
 
 
+def vanity_shield_of(collection) -> Optional[dict]:
+    """The vanity shield set on a ship or kit collection, as stored (`set_vanity_shield`), or None."""
+    raw = collection.get(VANITY_KEY, "") if collection is not None else ""
+    try:
+        data = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("material") else None
+
+
+def set_vanity_shield(collection, shield: Optional[VanityShield]) -> None:
+    """Record (or with None, clear) the collection's vanity shield; the next `apply_kit_skin` shows it."""
+    if shield is None:
+        if VANITY_KEY in collection:
+            del collection[VANITY_KEY]
+        return
+    collection[VANITY_KEY] = json.dumps(
+        {"id": shield.shield_id, "label": shield.label, "material": shield.material, "bones": sorted(shield.bones)},
+        separators=(",", ":"),
+    )
+
+
+def _part_costume_bone(obj, resolver: StoMaterialResolver) -> str:
+    """The costume bone a part was imported on. Parts imported before it was recorded find it again from their
+    Costumegeometry record: by name for retail parts, by model for kit parts."""
+    bone = obj.get(PART_BONE_KEY, "")
+    if bone:
+        return bone
+    style = obj.get(PART_STYLE_KEY, "")
+    cg = resolver.get_cgeo(style) if style else None
+    if cg is None:
+        stem = os.path.basename(obj.get(PART_MSET_KEY, "")).rsplit(".", 1)[0]
+        cg = resolver._find_cgeo(obj.get(PART_MODEL_KEY, "") or stem, stem)
+    return cg.bone if cg is not None else ""
+
+
 def kit_collection_of(obj):
     """The assembled ship or kit collection (one carrying recorded skins) that holds `obj`, or None."""
     if obj is None:
@@ -125,7 +168,8 @@ def apply_kit_skin(
     crunch_exe: Optional[str] = None,
 ) -> int:
     """Rebuild every part's materials of a ship or kit collection for one skin, and for a preset that sets
-    which parts show, show those and hide the rest. Returns how many parts changed."""
+    which parts show, show those and hide the rest. Parts the collection's vanity shield (`set_vanity_shield`)
+    covers take its material instead. Returns how many parts changed."""
     data = _decoded(collection)
     skin = next((s for s in data.get("skins", ()) if s["id"] == skin_id), None)
     if skin is None:
@@ -137,6 +181,8 @@ def apply_kit_skin(
     shown = {paths[i] for i in show if 0 <= i < len(paths)} if show is not None else None
     prefer_htex = bool(collection.get("sto_prefer_htex", True))
     pack_textures = bool(collection.get("sto_pack_textures", True))
+    vanity = vanity_shield_of(collection)
+    vanity_bones = frozenset(vanity.get("bones", ())) if vanity else frozenset()
 
     tex_cache: Dict[object, object] = {}
     changed = 0
@@ -162,6 +208,8 @@ def apply_kit_skin(
             continue
         row = by_path.get(key)
         material, ctexs, colors = row if row is not None else ("", [], None)
+        if vanity_bones and costume_bone_key(_part_costume_bone(obj, resolver)) in vanity_bones:
+            material, ctexs, colors = vanity["material"], [], None
         tint = tuple(tuple(int(v) for v in c) for c in colors) if colors else None
         mat_map = resolve_and_build_materials(
             slot_names,
@@ -187,3 +235,25 @@ def apply_kit_skin(
         changed += swapped or toggled
     collection[KIT_SKIN_ACTIVE_KEY] = skin_id
     return changed
+
+
+def active_skin_id(collection) -> str:
+    """The skin a ship or kit collection shows: the one last applied, else its first."""
+    skins = kit_skin_list(collection)
+    return collection.get(KIT_SKIN_ACTIVE_KEY, "") or (skins[0][0] if skins else "")
+
+
+def apply_vanity_shield(
+    collection,
+    shield: Optional[VanityShield],
+    vfs: StoVfs,
+    resolver: StoMaterialResolver,
+    *,
+    crunch_exe: Optional[str] = None,
+) -> int:
+    """Put a vanity shield on a ship or kit collection (None takes it off) over its active skin.
+
+    Returns how many parts changed.
+    """
+    set_vanity_shield(collection, shield)
+    return apply_kit_skin(collection, active_skin_id(collection), vfs, resolver, crunch_exe=crunch_exe)

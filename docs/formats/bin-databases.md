@@ -19,6 +19,7 @@ This page lists each `Bin/*.Bin` file the addon reads, its record layout as far 
 | [`Objlib.Bin`](#objlibbin) | Inline | `StoPropCatalog` | Object library group tree, transforms, material swaps |
 | [`Dyncostume.Bin`](#dyncostumebin) | Inline | `parse_dyncostume_bin` | Animated/dynamic props: skeleton + parts |
 | [`Dynfx.Bin`](#dynfxbin-fx-spawned-costumes) | PSS | `StoFxCostumeIndex` | Costumes a ship's FX spawn on its bones |
+| [`Dynfx.Bin`](#dynfxbin-vanity-shield-material-swaps) | PSS | `StoVanityShieldIndex` | Vanity shields: hull material swaps and the bones they cover |
 | [`Dynanimchart.Bin`](#dynanimchartbin) | Inline | `StoFxCostumeIndex` | Anim chart: which clip a costume's anim bits play |
 | [`Clientmessagesenglish.Bin`](bin-containers.md#localized-messages-clientmessagesenglishbin) | Inline | `load_english_messages` | English display names |
 
@@ -374,6 +375,30 @@ The importer turns the chain into one matrix (`fx_placement_matrix` in [`ship_as
 | `Fxspinnerbottom` | `P_…_Bottom` | (-0.7, 0, -0.75) | | (-0.2588, 0, -0.9659, 0) | 180° about an axis 15° off Z: upside down |
 
 Blank cells are defaults: position 0, scale 1. Every corner spinner then points outward from the hull. The other two Aetherian ships have no rotations. The Nirvana's squares attach with identity transforms. The station's diamonds are scaled (0.9, 0.7, 0.9) by `Animfx_Sto_Aetsb1_Diamonds`, so they are flattened on the up axis. Without these transforms the spinners would stand upright and cut through the hull. Decoding takes about 0.05 s per FX, and the result is cached.
+
+## Dynfx.Bin (vanity shield material swaps)
+
+A vanity shield, and a reputation or lockbox shield set that changes the hull's look, runs an FX that swaps the hull material while it is equipped. `StoVanityShieldIndex` ([`core/vanity_shields.py`](../../core/vanity_shields.py)) reads the swaps as string lists. The FX is usually a pair: `Cfx_<item>_Materialswap` starts the swap and stops it on cloak, and its child `C1_<item>_Materialswap` holds the swap itself:
+
+```
+C1_Lbfx_Cb32_Borg_Vanity_Shield_Materialswap, <.Dfx>, Start, Ship_Brg_Typeh3, Shipwidefx,
+  Nacellel, Naceller, Nacellelb, …, Missionpod, Saucer, Hull, …, Stanchionrgun, Killshieldswap, Kill
+```
+
+- **Material**: a `Materials.Bin` record. Ship hull textures share one atlas layout per faction, so one material fits every hull; the nacelle grilles and deflector glows change with it. The nine Baseball materials all use `Ship_Mat_Ris_Type2_D` under different team colours.
+- **Bones**: costume bones without the ship prefix. `Saucer` covers `Fc4_Saucer` and `Aetd1_Saucer`. Records list 47 bones, or 35 in newer ones that drop the `*gun` / `*joint` bones. Window pods (`*winpods`), decals (`*decal`, `*idname`, …) and glass and accent parts (`*aa`, `*lights`) are never listed, so they keep their own materials. The Omega record adds `Nacellelaa`.
+
+**Detection.** A record is a vanity shield swap when all of these hold:
+
+- its name contains `shield` and not `test`,
+- it lists the bones `Hull`, `Saucer`, `Nacellel` and `Naceller`,
+- it names a `Ship_*` / `Mat_Ship_*` material the resolver knows.
+
+The same mechanism drives combat effects (`Fx_*` / `Mfx_*` overlay materials, `Hull_Plasmafire`, `Feedback_Shield`), damage decals and cloaks; the material test leaves them out. A few sets have only the `Cfx_` record, holding the material itself (`Cfx_Ship_Bre_Loot_Shieldfx_Materialswap`). Records that swap in the same material are one look and are merged (the Undine reputation set and its loot shield). The live data has 78 looks.
+
+**Names.** The client has no link from an item (`Itemdef`, server data) to its FX, and item name messages are keyed by hash. `_KNOWN_LABELS` holds the in-game names of the shields that could be matched by hand from their FX name (event, lockbox number, reputation and tier). The others are labelled from the FX name, with faction codes spelled out (`Cfx_Ship_Bre_Loot_…` → "Breen Shield", `Cb26` → "(Lockbox 26)").
+
+**Applying.** The importer stores each part's costume bone on its object (`sto_costume_bone`) and the active shield on the ship's collection (`sto_vanity_shield`). Every skin applied while a shield is set gives the shield's material to the parts on its bones, with no Ctex choices or colours. Taking the shield off rebuilds the active skin.
 
 ## Dynanimchart.Bin
 

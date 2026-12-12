@@ -182,6 +182,11 @@ class StoFxCostumeIndex:
         self._skel_strings = _inline_record_strings(self.vfs, "Bin/Costumeskeleton.Bin")
         self._chart_strings = _inline_record_strings(self.vfs, "Bin/Dynanimchart.Bin")
 
+    def fx_bin(self) -> Optional[PackedStructBin]:
+        """The loaded ``Dynfx.Bin`` (None if it is missing or unreadable), for other readers of FX records."""
+        self._ensure_loaded()
+        return self._fx
+
     def _fx_strings(self, fx_name: str) -> List[str]:
         if self._fx is None:
             return []

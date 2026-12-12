@@ -92,6 +92,11 @@ def get_ship_catalog(piggs_dir: Optional[str] = None) -> Optional[StoShipCatalog
     return _CACHED_CATALOG
 
 
+def peek_ship_catalog() -> Optional[StoShipCatalog]:
+    """The session's ship catalog if the archives are already loaded, without loading them (for UI callbacks)."""
+    return _CACHED_CATALOG if _CACHED_VFS is not None else None
+
+
 def get_model_headers(piggs_dir: Optional[str] = None) -> Optional[StoModelHeaders]:
     global _CACHED_MODEL_HEADERS
     vfs = get_vfs(piggs_dir=piggs_dir)
