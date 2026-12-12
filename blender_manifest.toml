@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "sto_importer"
-version = "1.5.0"
+version = "1.5.1"
 name = "Star Trek Online Importer"
 tagline = "Import STO HOGG, MSET, WTEX, HTEX and SKEL assets"
 maintainer = "STO_Blender Contributors"
