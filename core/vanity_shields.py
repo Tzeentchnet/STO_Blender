@@ -55,8 +55,11 @@ _WORDS: Dict[str, str] = {
     "rp": "Reputation", "rep": "Reputation", "memalpha": "Memory Alpha", "aegisset": "Aegis Set", "int": "Intel",
 }
 
-# Names the game shows, keyed by the lowercase swap material, matched by hand from the FX name (its event,
-# lockbox or reputation and tier) to the in-game item list. Shields not listed are labelled from their FX name.
+# Names the game shows, keyed by the lowercase swap material. They were matched by hand to the game's vanity
+# shield list, which runs in release order: lockbox shields by their FX's lockbox number (Cb25 Tzenkethi ...
+# Cb42 Platinum), reputation sets in reputation order (tier set, then T6 vanity), each checked against the
+# look. "(no item)" marks a swap that no item costume (``Defs/Costumes/Ships/Prt``) uses. Shields not listed
+# are labelled from their FX name.
 _KNOWN_LABELS: Dict[str, str] = {
     "ship_mat_baseball_niners": 'Baseball Vanity Shield: Deep Space "Niners"',
     "ship_mat_baseball_logicians": "Baseball Vanity Shield: Vulcan Logicians",
@@ -82,13 +85,13 @@ _KNOWN_LABELS: Dict[str, str] = {
     "ship_mat_fed_protostar_type1": "Prodigy Vanity Shield",
     "ship_mat_shrike_type1_vanity": "Shrike Vanity Shield",
     "ship_mat_brn_courier_type1": "Breen Courier Vanity Shield",
-    "ship_mat_aet_hull_type1": "Aetherian Vanity Shield",
+    "ship_mat_aet_hull_type1": "Platinum Vanity Shield",
     "ship_mat_fed_starfleet_32c": "32nd Century Federation Vanity Shield",
     "ship_mat_kfa_khitomer_vanity_type1": "Alliance Vanity Shield",
     "ship_prt_endeavor_vanity": "Endeavour Vanity Shield",
     "ship_prt_medical_tribute_vanity": "Medical Vanity Shield",
     "ship_prt_breast_cancer_awareness_overlay": "Pink Vanity Shield",
-    "ship_mat_fed_dsc_section_31_type1_brg": "Omega Force Vanity Shield",
+    "ship_mat_fed_dsc_section_31_type1_brg": "Omega Vanity Shield (no item)",
     "ship_prt_fed_overlay": "M.A.C.O. Resilient Shield Array",
     "ship_prt_klg_overlay": "Klingon Honor Guard Covariant Shield Array",
     "ship_prt_brg_overlay": "Assimilated Regenerative Shield Array",
@@ -120,6 +123,23 @@ _KNOWN_LABELS: Dict[str, str] = {
     "ship_fek_type3": "Fek'Ihri Vanity Shield",
     "ship_mat_fek_feks1_vanity": "Fek'Ihri Soulfire Vanity Shield",
     "ship_mat_ec_viridian_type1": "Emerald Chain Intel Juggernaut Vanity Shield",
+    "ship_prt_neut_overlay_t6": "Omega Force Vanity Shield",
+    "ship_mat_rmn_re8_vanity": "Zhat Vash Vanity Shield",
+    "ship_mat_cos_cose1_type1": "Courier Raider Vanity Shield",
+    "ship_prt_cb38_confed_vanity": "A Safe Galaxy Refit Vanity Shield",
+    "ship_rem_rc1_t6_type1": "New Romulus Reman Vanity Shield",
+    "ship_jem_jf1_type1": "Jem'Hadar Resilient Shields",
+    "ship_jem_mat_type5b": "Gamma Synergistic Resilient Shield Array",
+    "ship_mat_baj_type1": "Bajor Defense Covariant Shield Array",
+    "ship_mat_pvp_type2": "Prevailing Resilient Shield Array",
+    "ship_brn_type2": "Dielectric Oscillation Resilient Shields",
+    # Not in the item list the names above were matched against: named from their item costumes.
+    "ship_prt_cryptic20_vanity": "Cryptic 20th Anniversary Vanity Shield",
+    "ship_ela_type3_nvidia_vanity": "NVIDIA Vanity Shield",
+    "ship_mat_vot_type1": "Voth Shield Set",
+    "ship_ico_all_type2_zwrite": "Iconian Herald Vanity Shield (2026)",
+    "ship_ico_all_type3_zwrite": "Iconian Herald Vanity Shield, Alternate (2026)",
+    "ship_dis_mat_type1": "Lockbox 26 Vanity Shield (no item)",
 }
 
 

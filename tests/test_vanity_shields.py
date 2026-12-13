@@ -6,6 +6,7 @@ import pytest
 
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.vanity_shields import (
+    _KNOWN_LABELS,
     costume_bone_key,
     find_vanity_shields,
     fx_label,
@@ -56,7 +57,7 @@ def test_vanity_shields_found_merged_and_labelled():
     assert undine.label == "Counter-Command Covariant Shield Array"
 
     breen = shields["Ship_Brn_Type2"]
-    assert breen.label == "Breen Shield"
+    assert breen.label == "Dielectric Oscillation Resilient Shields"
     assert "nacellelaa" in breen.bones
 
 
@@ -92,6 +93,9 @@ def test_live_vanity_shields():
     assert niners.label == 'Baseball Vanity Shield: Deep Space "Niners"'
     assert {"hull", "saucer", "nacellel", "naceller"} <= niners.bones
     assert cat.get_vanity_shield(niners.shield_id) is niners
+    # Every shield the client ships has a hand-checked name, and no two share one.
+    assert all(m in _KNOWN_LABELS for m in by_mat), sorted(set(by_mat) - set(_KNOWN_LABELS))
+    assert len({s.label for s in shields}) == len(shields)
     assert cat.get_vanity_shield("Cfx_Ship_Loot_Shieldfx_Antiundine") is by_mat["ship_prt_antiundine_type1"]
     # Combat overlays and damage FX use the same mechanism but are no vanity shields.
     assert not any(m.startswith(("fx_", "mfx_")) or "damage" in m for m in by_mat)
