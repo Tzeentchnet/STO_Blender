@@ -1,5 +1,7 @@
 # Star Trek Online Importer for Blender 5.2+
 
+![Top features: 900+ retail and 1,600+ NPC ships, 78 vanity shields, 18,900+ rigged characters and creatures, 16,800+ animation clips, 27,800 prefabs, whole maps, 671 game shaders rebuilt as Blender nodes, high-res textures, no extraction needed](docs/images/top-features.webp)
+
 A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importing *Star Trek Online* (`.hogg`, `.mset`, `.wtex`, `.htex`, `.skel`) assets directly from your game installation (`piggs/`), built around [PlumberTaskForce/Datamining-Guide](https://github.com/PlumberTaskForce/Datamining-Guide) format knowledge with zero required external tools.
 
 ## Examples
