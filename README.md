@@ -4,6 +4,8 @@
 
 A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importing *Star Trek Online* (`.hogg`, `.mset`, `.wtex`, `.htex`, `.skel`) assets directly from your game installation (`piggs/`), built around [PlumberTaskForce/Datamining-Guide](https://github.com/PlumberTaskForce/Datamining-Guide) format knowledge with zero required external tools.
 
+*This is an unofficial fan project. It is not affiliated with or endorsed by the developer or publisher of Star Trek Online, or the owners of Star Trek.*
+
 ## Examples
 
 | | |
@@ -51,3 +53,6 @@ A native **Blender 5.2 LTS** Extension/Add-on for directly browsing and importin
 2. In Blender 5.2: **Edit -> Preferences -> Get Extensions -> Install from Disk** (or symlink/copy into `%APPDATA%\Blender Foundation\Blender\5.2\extensions\user_default\sto_importer`).
 3. Enable **Star Trek Online Importer** and verify the **STO Piggs Directory** (`G:\SteamLibrary\steamapps\common\Star Trek Online\Star Trek Online\Live\piggs` or click **Auto-Detect**).
 4. Open the **3D Viewport -> N-Panel -> STO Importer** tab (or **File -> Import** for standalone `.mset`, `.wtex`/`.htex`, `.skel` files).
+
+## License
+The add-on's code is free software under the [GNU General Public License](LICENSE), version 3 or later. This does not cover Star Trek Online's artwork and other game assets, including those shown in the images here: they belong to their owners.
