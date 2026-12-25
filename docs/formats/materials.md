@@ -9,14 +9,24 @@ STO materials are instances of **shader templates**: graphs of shader operations
 
 `Materials.Bin` (see [`.Bin` databases](bin-databases.md#materialsbin)) holds:
 
-* **607 shader templates**: the leading inline list of plain-binary `ShaderTemplate` structs. A template's `ShaderGraph` lists its operations (`Name`, `OperationType`, input edges `InputName ← SourceName.SourceOutputName` with a swizzle, `FixedInput` values), plus `Flags` and `Reflection`.
-* **19,871 materials**: bit-packed `MaterialData` structs with `Template`, `OperationValue` (per op name: `InputName` → `FValue[]` floats or `SValue[]` texture names), `GfxFlags`, and `Fallback` templates for low settings (not used). 19,869 decode to their exact bit length. 19,865 resolve to a template; 4 name templates that are not shipped.
+* **671 shader templates**: the leading inline list of plain-binary `ShaderTemplate` structs. A template's `ShaderGraph` lists its operations (`Name`, `OperationType`, input edges `InputName ← SourceName.SourceOutputName` with a swizzle, `FixedInput` values), plus `Flags` and `Reflection`.
+* **22,643 materials**: bit-packed `MaterialData` structs with `Template`, `OperationValue` (per op name: `InputName` → `FValue[]` floats or `SValue[]` texture names), `GfxFlags`, and `Fallback` templates for low settings (not used). 22,641 decode to their exact bit length. 22,640 resolve to a template; one names a template that is not shipped. (Counts on this page: Live patch `ST.374.20261101a.34`, December 2026.)
 
 Both layouts come from the client's ParseTables, extracted with [`tools/gen_world_schema.py`](../../tools/gen_world_schema.py) (`materials` set). An unwritten element of a sparse float array is 0.
 
-**Operations** are defined in `shaders/operations/<type>.op` and implemented in `shaders/d3d/ops/<type>.phl`, both plain text in the archives. A definition lists inputs (`Float n`, `Type`, `Default { Type …, Floats …, Strings … }`) and outputs. Materials use 125 op types, and all of them have a definition. An op input's value comes from, in order: an edge from another op, the **material's value**, the template's **fixed input**, the **`.op` default**. The engine supplies the `TexCoord0` / `TexCoord1` (UV maps), `Time` (seconds) and `Color0` defaults.
+**Operations** are defined in `shaders/operations/<type>.op` and implemented in `shaders/d3d/ops/<type>.phl`, both plain text in the archives. A definition lists inputs (`Float n`, `Type`, `Default { Type …, Floats …, Strings … }`) and outputs. Materials use 132 op types, and all of them have a definition. An op input's value comes from, in order: an edge from another op, the **material's value**, the template's **fixed input**, the **`.op` default**. The engine supplies the `TexCoord0` / `TexCoord1` (UV maps), `Time` (seconds) and `Color0` defaults.
 
-**Costume textures** swap names inside a graph. `Costumetexture.Bin` (`PCTextureDef`, 4,975 records) gives `OrigTexture → NewTexture` plus `ExtraTexture` pairs, for example `Default_Basediffuse_01_D → M_Head_Basic_Asian_02_D`. A **costume material** (`Costumematerial.Bin`, `PCMaterialDef`, 6,403 records) names the Materials.Bin material it draws (`Material`) and its default CTEXs (`DefaultPattern`, `DefaultDetail`, `DefaultSpecular`, `DefaultDiffuse`, `DefaultMovable`). When a CMAT and a Materials.Bin record share a name, the CMAT wins: CMAT `Ship_Fed_Gc_Type1a` draws material `Ship_Fed_Gc_Type1a_Nx`. CTEXs chosen by the costume are applied before the CMAT defaults.
+**Costume textures** swap names inside a graph. `Costumetexture.Bin` (`PCTextureDef`, 5,708 records) gives `OrigTexture → NewTexture` plus `ExtraTexture` pairs, for example `Default_Basediffuse_01_D → M_Head_Basic_Asian_02_D`. A **costume material** (`Costumematerial.Bin`, `PCMaterialDef`, 7,500 records) names the Materials.Bin material it draws (`Material`) and its default CTEXs (`DefaultPattern`, `DefaultDetail`, `DefaultSpecular`, `DefaultDiffuse`, `DefaultMovable`). When a CMAT and a Materials.Bin record share a name, the CMAT wins: CMAT `Ship_Fed_Gc_Type1a` draws material `Ship_Fed_Gc_Type1a_Nx`. CTEXs chosen by the costume are applied before the CMAT defaults. Props, prefabs and maps always mean the Materials.Bin record, so for them the CMAT is left out (`as_costume=False`). Otherwise the prop costume of a character in a uniform would show a Vedek robe: that is what CMAT `Character_Master_Fresnel_01` puts on by default.
+
+### What a costume, prefab or map changes
+
+`MaterialOverrides` holds the changes one user of a material makes to it. `graph()` applies them to a copy of the material's graph, and each different set becomes its own Blender material:
+
+* **Texture swaps**, `(old, new)` pairs: Dyncostume parts, prefabs (swaps chain from the inner group outwards) and maps. A swap also catches an input the material leaves at the op's default texture. A map does not store pairs. It lists the textures a swapped subobject is drawn with, in the order the compiled shader binds them: the reflection texture first, then the texture inputs of every op the output uses, in template order (`MaterialGraph.shader_textures`). That order matches all 288 swapped draws on the 177 installed maps.
+* **Named constants**: a value for the op of that name, from a costume part's sliders and colours or a prefab's `MaterialProperty` (`set_op_constant`).
+* **Movable placement**: where a costume's scar or tattoo sits (`<op>_RovingTranslate` and `<op>_RovingRotateScale`).
+
+See [`.Bin` databases](bin-databases.md#parts-schema-decoded) for where they are stored.
 
 ### Flags
 
@@ -42,6 +52,7 @@ From `output.phl`, `output_inc.hlsl` and `lightingmodels/standard.lightingmodel`
 ```
 albedo           = LitColor
 alpha            = step(AlphaRef, Alpha.w)    unless NoAlphaCutout, or OPAQUE (Alpha unconnected)
+                 = saturate(Alpha.w)          with NoAlphaCutout
 spec_color       = SpecularValue * SpecularColor
 spec_power       = clamp(SpecularExponent * 128, 0.25, 128)                 Blinn-Phong
 refl_weight      = saturate(ReflectionWeight * (1 - saturate(ReflectionAddPercent)))
@@ -54,7 +65,7 @@ Normal maps: `TextureNormal` is `rangeExpand(rgb)`. `TextureNormalDXT5nm` with `
 
 Green is flipped for Blender. The binormals stored in the meshes run along +V of the game UVs, which is down the image (98.8% of 800k triangles in 150 retail `.mset` files). The normal maps match: a curl-free test on 285 retail maps found 222 DirectX style (green = slope down the image) and 16 OpenGL style. Blender's Normal Map node takes green along its bitangent, which is up the image. The importer flips image rows and V, but that leaves the channel values alone, so both material builders flip green (`NORMAL_FLIP_GREEN`). A height field integrated from a map and rendered as real geometry matches the flipped normal map, not the unflipped one.
 
-`Color0` is the object colour times the vertex colour (`getColor0` in `vs_inc.hlsl`: `cbPerObject.color0 × vertex_color`). The object colour is "tint colour 0" (`color0.op`), which a costume sets. Templates use `Color0` for vertex lighting, reflection masks and texture blends. Ship hulls carry mostly black vertex colours with baked glow near the nacelles.
+`Color0` is the object colour times the vertex colour (`getColor0` in `vs_inc.hlsl`: `cbPerObject.color0 × vertex_color`). The object colour is "tint colour 0" (`color0.op`), which a costume, a prefab's tint or a map placement sets. Templates use `Color0` for vertex lighting, reflection masks and texture blends. Ship hulls carry mostly black vertex colours with baked glow near the nacelles.
 
 ### In Blender
 
@@ -64,7 +75,7 @@ Green is flipped for Blender. The binormals stored in the meshes run along +V of
 |---|---|
 | `LitColor` | Base Color, through Gamma 2.2 |
 | `UnlitColor` | Emission Color (Gamma 2.2), strength 1 |
-| `Alpha` | Alpha. `step(AlphaRef)` cut-out (dithered); soft for `Transparent` / `Additive` / `Decal` materials (all blended). Unconnected, or a constant ≥ `AlphaRef`: opaque |
+| `Alpha` | Alpha. `step(AlphaRef)` cut-out (dithered). Soft (blended) for `Transparent` / `Additive` / `Decal` materials and for `NoAlphaCutout` templates, 3,084 of which have none of those flags. Unconnected, a constant ≥ `AlphaRef`, or alpha read from a texture that has none (`sto_has_alpha`): opaque |
 | `SpecularValue × SpecularColor` | Specular IOR Level = value × brightest channel (1 = F0 0.08). Specular Tint = colour / brightest channel |
 | `SpecularExponent` | Roughness = `(2 / (power + 2))^¼`, at least 0.3 |
 | `refl_weight`, sky reflection | Metallic (reflection tinted by the albedo) |
@@ -77,15 +88,15 @@ Green is flipped for Blender. The binormals stored in the meshes run along +V of
 
 Engine inputs:
 
-* `Time` is a Value node driven by `frame / fps`, so `TexScrollScale`, `Scroll` and `TexCellScroll` materials animate.
-* Reflection maps (`GetSkyReflectionSample` in `ps_inc.hlsl`). 97 materials' own maps are used directly (`load_vfs_environment`):
-  * **Cube maps** (`*_cube`, 48 maps): the Crunch transcoder keeps all six faces, and `cube_to_equirect` (`core/dds.py`) resamples them to an equirect image in Blender's axes. A Blender direction `(x, y, z)` is the game direction `(x, z, −y)`. An Environment Texture node samples it with the world-space Reflection vector.
-  * **Sphere maps** (`*_spheremap`, 46 maps): the game samples `R_view.xy × (0.5, −0.5) + (0.5, −0.5)` with the view-space reflection vector. In Blender that is the camera-space Reflection vector at UV `0.5 + 0.5 × R.xy` (V flipped), like a matcap.
+* `Time` is a Value node driven by the frame and the scene's own frame rate (`frame * base / fps`), so `TexScrollScale`, `Scroll` and `TexCellScroll` materials animate, and keep their speed when the frame rate changes later.
+* Reflection maps (`GetSkyReflectionSample` in `ps_inc.hlsl`). About 980 materials name a map of their own, which is used directly (`load_vfs_environment`):
+  * **Cube maps** (`*_cube`, 76 maps): the Crunch transcoder keeps all six faces, and `cube_to_equirect` (`core/dds.py`) resamples them to an equirect image in Blender's axes. A Blender direction `(x, y, z)` is the game direction `(x, z, −y)`. An Environment Texture node samples it with the world-space Reflection vector.
+  * **Sphere maps** (`*_spheremap`, 22 maps): the game samples `R_view.xy × (0.5, −0.5) + (0.5, −0.5)` with the view-space reflection vector. In Blender that is the camera-space Reflection vector at UV `0.5 + 0.5 × R.xy` (V flipped), like a matcap.
 * `Oscillator`, `TexRotate` and `TimeGradient` inputs (`OscillatorValue`, `RotationMatrix`, `FadeValue`) are computed by the client on the CPU each frame (`setupDynamicConstants` in `gfxmaterialsopt.cpp`). The importer rebuilds them from the op's own inputs:
   * `Oscillator` = `Amplitude × sin(Time × Frequency + Phase)`. Many lights store `Amplitude 0`, which makes them steady.
   * `TexRotate`: angle = `RotationRate × Time` when the rate is not 0, else `Rotation × 2π`. `RotationMatrix = (cos·sx, −sin·sx, sin·sy, cos·sy)` with `Scale = (sx, sy)`.
   * `TimeGradient` follows the time of day `t` in hours. It rises over `Start → StartFade` and falls over `End → EndFade`; a fade end before its start wraps past midnight. Outside the fades it is 1 inside the span and 0 outside, and the result is `Minimum + (Maximum − Minimum) × g`. In Blender `t` is the scene custom property **`sto_time_of_day`** (0–24, default 0 = midnight, so night-time glows are on). A simple-expression driver reads it, so it works without Python auto-run. Change it under *Scene Properties → Custom Properties*.
-* `Color0` is a `Color` attribute node, multiplied by costume colour 0 when the costume supplies colours (a white colour 0 adds no node). Using colour 0 alone, without the vertex colour, lit ship hulls at full strength through their `Vertex_Color × 2` vertex-lighting term. Meshes without a colour stream are imported with a white `Color` attribute, because the engine's `Color0` is white then: ship window pods (`Federation_Ship_01`, `LitColor = Diffuse × Color0`) would otherwise render black.
+* `Color0` is a `Color` attribute node times the object's colour (an Object Info node: *Object Properties → Viewport Display → Color*, white by default) times costume colour 0 when the costume supplies colours. Maps and prefabs put the game's object tint in the object colour, so one material serves every tint, and it can be changed there. `NoTint` materials take plain white instead. Using colour 0 alone, without the vertex colour, lit ship hulls at full strength through their `Vertex_Color × 2` vertex-lighting term. Meshes without a colour stream are imported with a white `Color` attribute, because the engine's `Color0` is white then: ship window pods (`Federation_Ship_01`, `LitColor = Diffuse × Color0`) would otherwise render black.
 * Costume colours 1–3 replace the `ColorValue` ops named `Color1` … `Color3`. They are 8-bit and used unconverted, because the graph runs in gamma space.
 * Skin templates get the skin colour as costume colour 0 and keep their own `Color1` – `Color3`.
 * **Engine tint.** Templates without `HANDLES_COLOR_TINT` (most world, prop and glass templates) are tinted by the engine: `applyVertexColorTint` (`output_inc.hlsl`) multiplies `LitColor` and `UnlitColor` by `Color0`. The importer does the same, except for `NoTint` materials. A helmet visor (`Transparent_Fresnel_Reflect`) takes its part's colour 0 this way, and world meshes their vertex colours.
@@ -98,13 +109,15 @@ Each material keeps `sto_template`, `sto_graph_flags`, `sto_gfx_flags` and, when
 * Depth fades take the scene behind as far away: `DepthFadeWeight` and `AlphaPlaneFade` give 1, `DepthFade` and `DepthFadeLog` give their `BackgroundColor` (`lerp(Foreground, Background, 1)`), `WaterDepthFade` gives `lerp(Foreground, Background, Scale)`. `CameraDist` gives 0.
 * `FresnelTerm_Advanced` uses the geometry normal; `Sphericalcoordsvs` uses the camera-space normal.
 * `ScreenTexCoord` (`getVPosNormalized`, 0..1 with the origin at the top left) is Blender's Window coordinate with V flipped, so textures sampled with it stay fixed to the screen or camera frame. `TextureProjection` adds `calcUVProjection(tangent, binormal, view) × Depth` (`(−T·V, −B·V)`, V towards the camera) to its texcoord, using the `UVMap` tangent. The game binormal runs along +V of the game UVs (measured on retail `.mset` binormals), which is `−cross(N, T)` in Blender. Blender exposes no bitangent sign, so on mirrored UV islands the vertical offset comes out reversed.
-* **Colour behind the surface.** `Refract`, `RefractAndFade`, `ScreenColor`, `ScreenColor_TexCoord` and `ScreenColorBlurred` sample the screen. 818 materials use them (water, liquids, glass, refraction effects), mostly as unlit colour on an opaque surface (622 feed only `UnlitColor`). The importer builds the outputs twice, with the screen colour at 0 and at 1. In practice they are linear in it (`A + B × screen`), so the material is built from `A`, and a Transparent BSDF of colour `B` is added to its surface. Such materials render Blended, because the game draws them after the opaque scene, and carry `sto_screen_transparency`. The refraction offset (`WaterRefract`, the normal-based skew) is not reproduced by default: what is behind shows undistorted. With the **Refraction** import option, `B` goes to a Refraction BSDF (IOR 1.08, roughness 0.03) instead, so what is behind (such as interior hull pieces under a glass shell) shifts with the facets, close to the game's screen offset. Those materials render Dithered with ray-traced transmission and Slab thickness, and carry `sto_screen_refraction`. The import turns on the scene's EEVEE ray tracing, because without it the Refraction BSDF looks worse than blended transparency.
-* Deferred decals, atmospheric scattering, parallax and function calls pass their main input through.
+* **Colour behind the surface.** `Refract`, `RefractAndFade`, `ScreenColor`, `ScreenColor_TexCoord` and `ScreenColorBlurred` sample the screen. 920 materials use them (water, liquids, glass, refraction effects), mostly as unlit colour on an opaque surface. The importer builds the outputs twice, with the screen colour at 0 and at 1. In practice they are linear in it (`A + B × screen`), so the material is built from `A`, and a Transparent BSDF of colour `B` is added to its surface. Such materials render Blended, because the game draws them after the opaque scene, and carry `sto_screen_transparency`. The refraction offset (`WaterRefract`, the normal-based skew) is not reproduced by default: what is behind shows undistorted. With the **Refraction** import option, `B` goes to a Refraction BSDF (IOR 1.08, roughness 0.03) instead, so what is behind (such as interior hull pieces under a glass shell) shifts with the facets, close to the game's screen offset. Those materials render Dithered with ray-traced transmission and Slab thickness, and carry `sto_screen_refraction`. The import turns on the scene's EEVEE ray tracing, because without it the Refraction BSDF looks worse than blended transparency.
+* `AtmosphericScatter_Space` (367 materials, planet atmospheres) gives its `UnlitColor`, or black: the scattering itself needs the game's sun and a 3D lookup texture. The atmosphere shell then shows only the soft edge its alpha gives it, and the planet under it stays visible.
+* Deferred decals stay on their own mesh with the mesh's UVs. Parallax mapping uses the surface UVs. Shader functions (`functioncall`) pass each `x_In` on to `x_Out`.
+* Any other op without a translation gives **0**, unless one of its inputs is clearly the same kind of value: `x_in` for `x_out`, a texcoord for a two-component output, or a connected colour-like input of the output's width (`GraphTranslator._unsupported`). 12 op types used by about 130 materials are left, mostly camera and sun directions.
 * `TexCellScroll` shows frames without the cross-fade.
-* The HSL adjustment of `ColorTint4HSL_*` (`tintHSLtoHSV` in `utils_inc.hlsl`) is skipped. This is exact for every shipped material: all 372 use `ColorTint4HSL_Replace` with `Hue0`, `Saturation0` and `Luminance0` wired to zero `Vector3` ops, and with zero shifts the HSV → HSL → HSV round trip returns the diffuse unchanged.
-* Reflections of the sky (`ReflectionTexture = 0_from_sky_file`, 6,803 materials) use Blender's world. Material maps ignore `ReflectionMIPBias` (no blur), and `HDRRangeDecompress` (a sky exposure factor) is taken as 1.
+* The HSL and HSV adjustments of `ColorTint4HSL_*` / `ColorTint4HSV_*` (`tintHSLtoHSV` in `utils_inc.hlsl`) are built when their amounts are constants. Of the 502 materials with `ColorTint4HSL_Replace`, all but one feed zeros, which leaves the colour as it is and adds no nodes. The exception is `Avatar_Brg_Wristgun_Costumefx_01`.
+* Reflections of the sky (`ReflectionTexture = 0_from_sky_file`, 7,760 materials) use Blender's world. Material maps ignore `ReflectionMIPBias` (no blur), and `HDRRangeDecompress` (a sky exposure factor) is taken as 1.
 
-All 611 templates in use build headless in Blender 5.2 without errors (one material per template).
+All 671 templates build headless in Blender 5.2 without errors (one material per template).
 
 ## Channel fallback
 
@@ -129,7 +142,7 @@ Used when a material has no decodable shader graph, or when **Game Shader Graphs
 
 ### Ignored textures
 
-Engine placeholders and helper maps are never resolved. These include `white`, `black`, `64x64white`, the `default_*` family (`default_n`, `default_diffuse_d`, `default_flatnormal_nx`, …), `trimlink_c`, `chrome_spheremap`, and any stem starting `trim_` or ending `_spheremap` / `_cubemap`. Textures under `/system/templates/` or `/avatars/defaults/` are also rejected.
+In the channel fallback, engine placeholders and helper maps are never resolved. (The shader graphs load them like any other texture.) These include `white`, `black`, `64x64white`, the `default_*` family (`default_n`, `default_diffuse_d`, `default_flatnormal_nx`, …), `trimlink_c`, `chrome_spheremap`, and any stem starting `trim_` or ending `_spheremap` / `_cubemap`. Textures under `/system/templates/` or `/avatars/defaults/` are also rejected.
 
 ### Placeholder material names
 

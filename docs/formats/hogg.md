@@ -42,7 +42,7 @@ A `.hogg` file is a Cryptic Engine archive. STO keeps nearly all its game data i
 | Offset | Type | Field | Notes |
 |---|---|---|---|
 | 0x00 | u64 | offset | Absolute file offset of the stored data |
-| 0x08 | u32 | size | Stored (possibly compressed) size. `0` means an empty or deleted slot, which is skipped. |
+| 0x08 | u32 | size | Stored (possibly compressed) size. `0xFFFFFFFF` marks a **free slot** (7 archives of the install have some). Those and entries of size `0` are skipped. |
 | 0x0C | u32 | timestamp | Unix time (seconds) the file was written. Kept as `HoggEntry.timestamp`. |
 | 0x10 | u32 | checksum | First 4 bytes of the MD5 of the **uncompressed** data, read as a little-endian u32. See [Checksums](#checksums). |
 | 0x14 | u32 | *unknown* | |
@@ -89,7 +89,7 @@ size1 bytes of operations:
 
 ## Building the index
 
-For each file list entry `i ≥ 1` with `size != 0` and a valid `ea_id`:
+For each file list entry `i ≥ 1` that is not a free slot (`size` is neither `0` nor `0xFFFFFFFF`) and has a valid `ea_id`:
 
 1. Read the EA entry and look up `datalist[path_id]` (NUL-stripped, UTF-8).
 2. Skip the entry if the path is empty or out of range.
@@ -124,7 +124,7 @@ Only `.wtex` entries have a header blob (66,888 of the 69,931 entries in `textur
 | 40 | `bins.hogg` |
 | 50 | `data.hogg` |
 
-Archives that fail to open (bad magic, version < 10, I/O error) are skipped. The reason is kept in `StoVfs.failed_archives` and shown in the preferences.
+Archives that fail to open (bad magic, version < 10, a cut-off file whose DataList is missing, I/O error) are skipped. The reason is kept in `StoVfs.failed_archives` and shown in the preferences.
 
 After loading, the VFS builds lookup tables:
 
@@ -141,6 +141,8 @@ After loading, the VFS builds lookup tables:
 2. Steam: the install path from the registry (`HKCU\Software\Valve\Steam\SteamPath`, `HKLM\…\Valve\Steam\InstallPath`) or the usual Linux/macOS folders, every library in `steamapps/libraryfolders.vdf` (current and old format), and in each library the `installdir` from `appmanifest_9900.acf`, else `steamapps/common/Star Trek Online`;
 3. registry values that mention "Star Trek Online" under the Perfect World Entertainment, Arc Games and Cryptic keys, and the `InstallLocation` (or icon or uninstaller path) of any uninstall entry whose display name contains "Star Trek Online";
 4. common Steam, Arc and Cryptic folders on every drive letter.
+
+A folder set by hand must exist and hold at least one `.hogg`; otherwise the preferences and the importers say so. Changing it empties the asset list and the map categories of the old folder.
 
 Below each root it looks up to three folders deep for `<Shard>/piggs`. The shard is the name of the parent folder: `Live`, or `Playtest` for Tribble. `autodetect_piggs_dir(shard=None)` tries the fixed paths first and otherwise returns the requested shard, then Live, then any shard. The preferences have a **Shard** setting for Auto-Detect.
 

@@ -45,7 +45,8 @@ model_scale                                             per-axis scale (default 
 
 * **Model name.** `strings[shared_bounds[shared_bounds_idx].model_idx]` is a Modelheaders model name (e.g. `_Stf_Esd_Door_01`). `StoModelHeaders.resolve_model_mset` resolves it to the `.mset`. Every model in Earth Spacedock resolves.
 * **Rotation.** `R = R_y(yaw) · R_x(pitch) · R_z(roll)`, the same convention as Objlib children. The world matrix is `[R·diag(scale) | pos]`. This was checked against the welded copies below, which store full matrices: median error 1e-6.
-* **Materials.** `drawable_lists_parsed[draw_list_idx].drawable_lods[0].subobject_idxs[]` → `subobjects_parsed[i]`, each with `{subobject_idx, modeldraw_idx, materialdraw_idxs[]}`. `material_draws_parsed[m].material_name_idx` → `strings[...]` is the material actually drawn on that subobject. Where it differs from the `.mset`'s own material, the assembler applies it as a material swap.
+* **Materials.** `drawable_lists_parsed[draw_list_idx].drawable_lods[0].subobject_idxs[]` → `subobjects_parsed[i]`, each with `{subobject_idx, modeldraw_idx, materialdraw_idxs[]}`. `material_draws_parsed[m].material_name_idx` → `strings[...]` is the material actually drawn on that subobject. Where it differs from the `.mset`'s own material, the assembler applies it as a material swap. If the draw has `has_swaps` (and no `fallback_idx`), `texture_idxs[]` lists the textures it is drawn with, in the order the shader binds them. The assembler compares them with the material's own and applies the differences as [texture swaps](materials.md#what-a-costume-prefab-or-map-changes): coloured atmospheres, sector labels and the like, in 129 of the 177 installed zones.
+* **Tint.** Each placement has a tint colour, set on about 849,000 of 1.5 million placements in the installed zones. It becomes the Blender object's colour (*Viewport Display → Color*), which the materials read as part of [`Color0`](materials.md#in-blender).
 * **Instanced models.** `model_instance_entries[]` (`WorldModelInstanceEntryParsed`) carry `instances[]` with `world_matrix_x/y/z`. These are the rows of a row-major 3×4 `[R·S | t]`, plus a `tint_color`.
 * **Spline models.** `spline_entries[]` are placed at their entry transform without the spline deformation.
 
@@ -117,6 +118,7 @@ STO_Zone_<zone>
 └── <zone>:<layer>
     ├── …/Geometry                  static models
     │   └── …/Geometry/Interactive  models owned by an interactable (parented to it)
+    ├── …/Terrain                   one object per terrain block (see Terrain)
     ├── …/Animation                 Anim_<id> pivots and their keyframed _Move/_Sway/_Spin/_Pulse empties
     ├── …/Lights/<Directional|Point|Spot|Projector|Aux Spot>
     ├── …/Volumes/<type>            Water, Skyfade, FX, … (technical types hidden in the viewport)
@@ -129,6 +131,8 @@ STO_Zone_<zone>
 Owned lights, FX, sounds and volumes are parented to their interactable but stay in their own category collection. Decoded fields are stored as `sto_*` custom properties. Nested property structs are flattened one level (`sto_WaterVolume_WaterDef`) or stored as JSON.
 
 `LightData` fields used: `light_type` (enum `1 DIRECTIONAL, 2 POINT, 3 SPOT, 4 PROJECTOR, 5 ENVIRONMENT, 6 AUX_SPOT`), `rot_world_mat` / `pos_world_mat`, `diffuse_hsv` (hue in degrees; value acts as brightness), `inner_radius` / `outer_radius` (feet), and `inner_cone_angle` / `outer_cone_angle` (degrees). **Assumed:** lights shine along their local −Y. Most ceiling spots in Earth Spacedock fit this, but it is not proven. Light energy in Blender is a rough heuristic.
+
+**Damaged files.** A cell, layer archive or terrain archive that does not decompress or decode is left out, with a warning that names it, and the rest of the map is imported.
 
 ## Parse tables
 
@@ -153,7 +157,7 @@ A table starts with a header entry (`type = 0x0400000000000000`, `store_offset =
 | 20 / 21 | struct / polymorphic struct (`subtable`) | | | |
 | 23 | BIT (width set at runtime; see below) | | | |
 
-`tools/gen_world_schema.py` finds these tables and writes the 62 world-cell structs to `core/world_schema.py`. 5,740+ tables exist in total, so the same approach could replace the hand-written layouts of the other `.Bin` databases (roadmap: schema-driven ParseN decoding).
+`tools/gen_world_schema.py` finds these tables and writes the 62 world-cell structs to `core/world_schema.py`. 5,740+ tables exist in total. The same tool writes the schemas of the material (`materials`), player costume (`costumes`), and object library, costume geometry, dynamic costume and skeleton (`objects`) databases. The last set keeps only the structs the importer reads; the others are skipped by their stored size.
 
 The cell structs are guarded by CRCs (`WorldStreamingInfo.wc_core_crc` / `wc_dynamic_crc`). When a game patch changes them, regenerate the schema.
 
@@ -201,7 +205,7 @@ Recovered from `bitstream.c` / `structpack.c` in the client:
   * BIT: `packed(bit width)`.
   * Pooled string: the next string ref if new, else a `1 bit 0` followed by a `ceil(log2 n)`-bit back-reference.
   * Non-pooled string: inline 8-bit characters up to a NUL (found in `Playercostume.Bin`, `PCTexWords.Text`).
-* **Bit widths** are filled into the tables at runtime. Known width other than 1: `MaterialDrawParsed.fallback_idx` = 6. It was found by requiring the stream to decode to exactly `L` bits.
+* **Bit widths** are filled into the tables at runtime. Known width other than 1: `MaterialDrawParsed.fallback_idx` = 6. It was found by requiring the stream to decode to exactly `L` bits, and all 177 installed zones do.
 
 ## Not imported (yet)
 

@@ -2,28 +2,32 @@
 
 This page lists each `Bin/*.Bin` file the addon reads, its record layout as far as the addon decodes it, and what the importer uses it for. For the container formats (ParseN, inline records, PackedStructStream, pstr), see [Cryptic `.Bin` containers](bin-containers.md).
 
-**Legend.** **pstr** is a padded string (see [Conventions](conventions.md#string-encodings)). *String scan* means the field is not read from a fixed position: the record is scanned for printable ASCII runs (`[\x20-\x7e]{3,160}`) and matched by content. These fields are heuristic.
+Counts were taken on the Live patch `ST.374.20261101a.34` (December 2026) unless noted. They grow with nearly every patch.
+
+**Legend.** **pstr** is a padded string (see [Conventions](conventions.md#string-encodings)). *String scan* means the field is not read from a fixed position: the record is scanned for printable ASCII runs (`[\x20-\x7e]{3,160}`) and matched by content. These fields are heuristic. *Schema* means the record is read with the client's own ParseTable by `FieldReader` ([`core/cryptic_struct.py`](../../core/cryptic_struct.py)), which decodes only the fields it is asked for and skips the rest by their stored size.
 
 | Database | Body | Reader | Used for |
 |---|---|---|---|
 | [`Materials.Bin`](#materialsbin) | PSS | `StoMaterialResolver` | Material → shader template + texture stems |
 | [`Costumematerial.Bin`](#costumematerialbin-cmat) | PSS | `StoMaterialResolver` | Costume material → CTEX / Materials.Bin / textures |
 | [`Costumetexture.Bin`](#costumetexturebin-ctex) | PSS | `StoMaterialResolver` | Costume texture set → texture stems per slot |
-| [`Costumegeometry.Bin`](#costumegeometrybin-cgeo) | Inline | `StoMaterialResolver` | Costume part → bone, `.mset`, model, default materials |
+| [`Costumegeometry.Bin`](#costumegeometrybin-cgeo) | Inline, schema | `StoMaterialResolver` | Costume part → bone, `.mset`, model, default materials |
 | [`Modelheaders.Bin`](#modelheadersbin) | Inline | `StoModelHeaders` | Model → source `.mset`, skin bone list, mountpoints |
 | [`Costumebone.Bin`](#costumebonebin) | Inline | `StoModelHeaders` | Costume bone → skeleton bone name |
 | [`Species.Bin`](#speciesbin) | Inline | `StoShipCatalog`, `StoCharacterCatalog` | Species → skeleton, named costume presets |
 | [`Playercostume.Bin`](#playercostumebin) | PSS | ship/character/prop catalogs | Costume → ordered parts, materials, textures, colors |
-| [`Skelinfos.Bin`](#skelinfosbin) | Inline | `load_skel_info_map` | Skeleton-info name → `.skel` path |
-| [`Costumeskeleton.Bin`](#costumeskeletonbin) | Inline | `load_costume_skeleton_map` | Costume skeleton name → `.skel` path |
-| [`Objlib.Bin`](#objlibbin) | Inline | `StoPropCatalog` | Object library group tree, transforms, material swaps |
-| [`Dyncostume.Bin`](#dyncostumebin) | Inline | `parse_dyncostume_bin` | Animated/dynamic props: skeleton + parts |
+| [`Skelinfos.Bin`](#skelinfosbin) | Inline, schema | `load_skel_info_map` | Skeleton-info name → `.skel` path |
+| [`Costumeskeleton.Bin`](#costumeskeletonbin) | Inline, schema | `load_costume_skeleton_map` | Costume skeleton name → `.skel` path |
+| [`Objlib.Bin`](#objlibbin) | Inline, schema | `StoPropCatalog` | Object library group tree, transforms, material and texture swaps, tints |
+| [`Dyncostume.Bin`](#dyncostumebin) | Inline, schema | `parse_dyncostume_bin` | Animated/dynamic props: skeleton + parts |
 | [`Dynfx.Bin`](#dynfxbin-fx-spawned-costumes) | PSS | `StoFxCostumeIndex` | Costumes a ship's FX spawn on its bones |
 | [`Dynfx.Bin`](#dynfxbin-vanity-shield-material-swaps) | PSS | `StoVanityShieldIndex` | Vanity shields: hull material swaps and the bones they cover |
 | [`Dynanimchart.Bin`](#dynanimchartbin) | Inline | `StoFxCostumeIndex` | Anim chart: which clip a costume's anim bits play |
 | [`Clientmessagesenglish.Bin`](bin-containers.md#localized-messages-clientmessagesenglishbin) | Inline | `load_english_messages` | English display names |
 
 All databases are loaded lazily the first time a catalog needs them. A database that is missing or fails to parse is treated as empty.
+
+The schemas are generated from the client by [`tools/gen_world_schema.py`](../../tools/gen_world_schema.py). Costumegeometry, Skelinfos, Costumeskeleton, Objlib and Dyncostume share [`core/object_schema.py`](../../core/object_schema.py) (set `objects`).
 
 ---
 
@@ -47,15 +51,7 @@ The string list is **de-duplicated**: a string already in the list is not repeat
 
 ### Op-input values
 
-The string list is only the start of a record. `PackedStructBin.get_record_bits(name)` returns the whole record as one LSB-first bit stream. After `[3]` (the op name, e.g. `Terrainmaterial_Preview1`) the string list names the op's inputs in the order they are stored. Float inputs are stored from **bit 50** of the record, one entry per input:
-
-```
-13 bits   header; the first 10 bits (stream order) are always 1011101100
-repeat:   2-bit code 01, then f32 (LE)      one per component
-2 bits    code 00                           end of the input (no components = op default)
-```
-
-So a `Float 2` input such as `Scale = (7, 7)` takes 13 + 2 × 34 + 2 = 83 bits, and a default `Float 1` input takes 15. Texture inputs use a different, undecoded layout, so `decode_leading_float_inputs` ([`core/terrain.py`](../../core/terrain.py)) stops at the first non-float input. That covers terrain materials, where `Scale` is always preceded by nothing or by `SpecularExponent, SpecularValue`. It reads the `Scale` of all 270 `Terrainmaterial` records with every header matching. The op's input names, types and defaults are in the game's `shaders/operations/*.op` files.
+The string list is only the end of a record. Its numbers and its structure (which input of which op has which value) are in the bit stream before it. `MaterialDatabase` ([`core/material_db.py`](../../core/material_db.py)) decodes both, texture inputs included, as described next. Terrain materials use the same decoder. The op's input names, types and defaults are in the game's `shaders/operations/*.op` files.
 
 ### Whole records (schema-decoded)
 
@@ -63,17 +59,17 @@ Each record is a whole bit-packed struct, decoded with the client's ParseTables 
 
 | Database | Struct | Records | Decode exactly |
 |---|---|---|---|
-| `Materials.Bin` leading list | `ShaderTemplate` (plain binary) | 607 | 607 |
-| `Materials.Bin` | `MaterialData` | 19,871 | 19,869 |
-| `Costumetexture.Bin` | `PCTextureDef` | 4,975 | 4,975 |
-| `Costumematerial.Bin` | `PCMaterialDef` | 6,403 | 6,403 |
-| `Playercostume.Bin` | `PlayerCostume` ([`core/costume_schema.py`](../../core/costume_schema.py)) | 21,548 | 21,548 |
+| `Materials.Bin` leading list | `ShaderTemplate` (plain binary) | 671 | 671 |
+| `Materials.Bin` | `MaterialData` | 22,643 | 22,641 |
+| `Costumetexture.Bin` | `PCTextureDef` | 5,708 | 5,708 |
+| `Costumematerial.Bin` | `PCMaterialDef` | 7,500 | 7,500 |
+| `Playercostume.Bin` | `PlayerCostume` ([`core/costume_schema.py`](../../core/costume_schema.py)) | 23,546 | 23,546 |
 
-What the fields mean, and how the importer uses them, is on [Materials & textures](materials.md#shader-templates-and-material-values). The op-input bit layout above is the `OperationValue` list of `MaterialData`, read by position (the terrain importer still uses that shortcut).
+What the fields mean, and how the importer uses them, is on [Materials & textures](materials.md#shader-templates-and-material-values).
 
 ## Costumematerial.Bin (CMAT)
 
-**Body:** PSS (`PCMaterialDef`: `Material` = the Materials.Bin material it draws, default CTEXs, allowed `Texture` list; see above). A costume material ("CMAT") is named in `Playercostume` / `Costumegeometry` records. The channel fallback reads only its string list. Its string list after `[0]` (name, scope, `.Cmat` path, `M.*` message key, `Trim_*`) mixes:
+**Body:** PSS (`PCMaterialDef`: `Material` = the Materials.Bin material it draws, default CTEXs, allowed `Texture` list; see above). A costume material ("CMAT") is named in `Playercostume` / `Costumegeometry` records. A costume material can share its name with a `Materials.Bin` record (558 do, and 23 of those draw something else). Only costumes mean the costume material; props, prefabs and maps name the `Materials.Bin` record (`resolve_graph(..., as_costume=False)`). The channel fallback reads only its string list. Its string list after `[0]` (name, scope, `.Cmat` path, `M.*` message key, `Trim_*`) mixes:
 
 * **CTEX names** (found in `Costumetexture.Bin`),
 * **Materials.Bin names** (the underlying shader material), and
@@ -83,7 +79,7 @@ What the fields mean, and how the importer uses them, is on [Materials & texture
 
 ## Costumetexture.Bin (CTEX)
 
-**Body:** PSS (`PCTextureDef`: `OrigTexture` → `NewTexture` plus `ExtraTexture` pairs, the swaps the shader-graph path applies). A CTEX names the textures for one costume texture set. The channel fallback reads it by string order: its string list contains `Default_*` **template placeholders**, each followed by the real texture for that slot:
+**Body:** PSS (`PCTextureDef`: `OrigTexture` → `NewTexture` plus `ExtraTexture` pairs, the swaps the shader-graph path applies). A CTEX names the textures for one costume texture set. It can also drive one constant of the material by a slider (`ValueOptions`) and limit where a movable texture such as a scar may sit (`MovableOptions`); see [Parts](#parts-schema-decoded). The channel fallback reads it by string order: its string list contains `Default_*` **template placeholders**, each followed by the real texture for that slot:
 
 | Placeholder prefix | Next texture goes to |
 |---|---|
@@ -96,20 +92,19 @@ What the fields mean, and how the importer uses them, is on [Materials & texture
 
 ## Costumegeometry.Bin (CGEO)
 
-**Body:** inline records. A CGEO is a costume part: one piece of geometry attached to one bone.
+**Body:** inline records (`PCGeometryDef`). A CGEO is a costume part: one piece of geometry attached to one bone. The fields up to the material list:
 
 ```
-pstr  name              CGEO name (lookup key, case-insensitive)
-pstr  scope             e.g. "ship_fe5/…" (ships are grouped by the first path segment)
-u32   unknown
-u32   sub_size
-u8    sub[sub_size]     DisplayName message; begins with a pstr message key
-pstr  bone              costume bone the part attaches to
-pstr  mset_name         .mset stem
-pstr  model_name        model inside the .mset
-u32   unknown
-pstr  default_material
-u32   material_count    (< 256)
+pstr  Name              CGEO name (lookup key, case-insensitive)
+pstr  Scope             e.g. "ship_fe5/…" (ships are grouped by the first path segment)
+u32   FileName          index into Files1
+u32   size; displayNameMsg   DisplayMessage; begins with a pstr message key
+pstr  Bone              costume bone the part attaches to
+pstr  Geometry          .mset stem
+pstr  Model             model inside the .mset
+pstr  MirrorGeometry    CGEO of the opposite side ("" = none); set in 2,244 records
+pstr  DefaultMaterial
+u32   material_count
 material_count × pstr   allowed / alternate materials
 ```
 
@@ -129,7 +124,9 @@ altpivot_count × {
     u32  sub_size
     sub:
         pstr  name            "Mountpoint_<bone>" for mountpoints; other names ignored
-        f32   v[9]            v[3..5] = mountpoint position (Cryptic space); others not interpreted
+        f32   rot[3]          pitch, yaw, roll (radians)
+        f32   pos[3]          position (Cryptic space, feet)
+        f32   scale[3]        1 except on a few hundred parts; not applied
 }
 u32   bone_count              (1 … 512)
 bone_count × pstr             skin bone names (the matrix palette for MSET BLK_MATIDXS)
@@ -139,7 +136,9 @@ The addon uses it to build:
 
 * **model → `.mset`**: `Files1[files1_index - 2]` gives the source file. Its stem is matched to a VFS `.mset`. Used to resolve Objlib model names.
 * **skin bone list**: maps MSET per-vertex matrix indices to bone names. See [MSET skin weights](mset.md#skin-weights).
-* **mountpoints**: `{bone: (x, y, z)}`, used by [`apply_mountpoint_overrides`](skel.md#mountpoint-overrides-ships).
+* **mountpoints**: `{bone: (x, y, z, pitch, yaw, roll)}`, used by [`apply_mountpoint_overrides`](skel.md#mountpoint-overrides-ships). About 110,000 mountpoints on 5,762 models, most of them turned.
+
+**Mountpoint rotation.** The bone turns by `R_y(yaw) · R_x(−pitch) · R_z(−roll)` (column vectors, Cryptic axes): the matrix of a map placement with pitch and roll reversed. This was found by trying every axis order and sign. Only this one gives the five nacelles set evenly around the Ba'ul hull (`Ship_Bau_Baud1`) one shared orientation, and it matches the Elachi `Ship_Ela_Eb1x` nacelles, whose skeleton already holds the same turn, to 0.7°. The windows around the Aetherian spinners face along it within 2–3°.
 
 Each table is keyed by both the full lowercase name and the part after the last `.`.
 
@@ -172,7 +171,7 @@ pstr  skeleton_bone                 the actual skeleton bone name
 
 Ship species also define the **ship kits**. A kit collects every CGEO whose scope starts with `ship_<code>`, plus every `.mset` whose filename matches `^(geo_)?(ship_<faction>_<code>)_…`. VFS `.mset` prefixes that no species covers become extra kits.
 
-A kit's or retail ship's **skins** (`StoShipCatalog.resolve_kit_skins`, `resolve_retail_skins`) are what the ship tailor lets you put on it. A retail ship starts with its own costume; a kit with its species' first preset. The species' other presets follow, then the hull materials. Only hull parts whose CGEO lists two or more materials count as a choice (a one-item list such as the Constitution's `Mat_Ship_Fed_Tos_Nacelle_Outer` caps is a fixed piece). A material is offered if at least half as many of those parts list it as list the most-listed one, which keeps per-part extras out (Fc1 offers its 27 tailor materials, each listed by 39 of 126 hull parts, but not `Ship_Prt_Brg_Overlay`, listed by 9). A material skin puts that material, with its own colours, on every hull part that lists it, and on hull parts that list nothing but wear an offered material (the Constitution's nacelles and side stanchions); window pods and decals keep the first skin's style. Kit parts are keyed by `.mset` path, retail parts by CGEO name: the Fs5a shows one mission-pod window mesh under two CGEOs in two materials. The menu name is the material's English tailor name: the fourth string of its `Costumematerial.Bin` record is an `M.*` message key (`Ship_Rmn_Type0` → `M.Zhflcf1` → "Aged Romulan").
+A kit's or retail ship's **skins** (`StoShipCatalog.resolve_kit_skins`, `resolve_retail_skins`) are what the ship tailor lets you put on it. A retail ship starts with its own costume; a kit with its species' first preset. The species' other presets follow, then the hull materials. Only hull parts whose CGEO lists two or more materials count as a choice (a one-item list such as the Constitution's `Mat_Ship_Fed_Tos_Nacelle_Outer` caps is a fixed piece). A material is offered if at least half as many of those parts list it as list the most-listed one, which keeps per-part extras out (Fc1 offers its 27 tailor materials, each listed by up to 89 of its 126 hull parts, but not `Ship_Prt_Brg_Overlay`, listed by 25). A material skin puts that material, with its own colours, on every hull part that lists it, and on hull parts that list nothing but wear an offered material (a few parts, such as damaged versions; 14 of the Constitution's 126 list nothing); window pods and decals keep the first skin's style. Kit parts are keyed by `.mset` path, retail parts by CGEO name: the Fs5a shows one mission-pod window mesh under two CGEOs in two materials. The menu name is the material's English tailor name: the fourth string of its `Costumematerial.Bin` record is an `M.*` message key (`Ship_Rmn_Type0` → `M.Zhflcf1` → "Aged Romulan").
 
 A kit's preset skin is also a **configuration** (`resolve_kit_preset_parts`): the kit `.mset`s its costume's CGEOs resolve to. A kit imports showing only its default preset's parts, and switching to another preset shows that preset's parts and hides the rest; hull-material skins leave the parts shown as they are. A kit's slots can hold several ships' parts. The Aetherian Dreadnought's Missionpod slot holds the Nirvana's (`Aetb1`) and the station's (`Aetsb1`) pods next to its own, and the Nirvana's sorts first, so the first-part-per-slot rule showed the wrong pod. The preset's parts are sorted first, so bone mountpoints come from the parts it wears. A preset counts as a configuration only if at least half of its hull parts (not window pods or decals) are the kit's. A kit keyed by a shared species code can carry another faction's presets: the Kazon `ship_kd1` kit holds the Klingon `Kd1a` window pods and decals but none of its hull. A kit whose default preset is no configuration keeps the first-part-per-slot rule. 447 of 810 kits have a configuration; in 108 the default preset wears a different part than the first one in some slot, and in 151 the presets differ in parts. Bones are fitted to the default preset's parts at import and are not refitted when the preset changes.
 
@@ -204,12 +203,17 @@ The whole record decodes as `PlayerCostume` (see [Whole records](#whole-records-
 | `Part[]` | One entry per costume bone (`PCPart`) |
 | `Part.Bone`, `Part.Geometry` | Costume bone and its **CGEO** |
 | `Part.Material` | The part's **CMAT** (or a Materials.Bin name) |
-| `Part.PatternTexture`, `DetailTexture`, `SpecularTexture`, `DiffuseTexture` | **CTEX** chosen for the CMAT's slots, e.g. the ship trim `Trim_3_C` (swaps `TrimLink_C`). Unset: the CMAT's default (`TrimLink_C` is itself a texture). `None` means no choice |
-| `Part.Color_0` … `Color_3` | The part's tint colours, RGBA U8. Fixed arrays are sparse, so an omitted channel is 0 |
+| `Part.PatternTexture`, `DetailTexture`, `SpecularTexture`, `DiffuseTexture`, `Movable.MovableTexture`, `ArtistData.ExtraTexture[]` | **CTEX** chosen for the CMAT's slots, e.g. the ship trim `Trim_3_C` (swaps `TrimLink_C`). Unset: the CMAT's default (`TrimLink_C` is itself a texture). `None` means no choice |
+| `Part.Color_0` … `Color_3` | The part's tint colours, RGBA U8. Fixed arrays are sparse, so an omitted channel is 0. `CustomColors.glowScale` multiplies each one (0 or 1 = no glow), so a glowing colour can pass 255 |
+| `Part.TextureValues`, `Movable` | Sliders (−100 … 100, 0 = the texture's default) for the constant that a chosen CTEX drives, e.g. scar strength, and the place, size and turn of the movable texture |
+| `Part.CustomColors` | `Reflection` and `specularity` weights per tint region, percentages: the constants `ReflectionWeight` and `SpecularWeight` |
+| `Part.ArtistData.ExtraColor[]`, `ExtraValue[]` | Constants of the material by name (`pcName`). Colours are 0–255. Values are percentages, except tilings (`constantType` 2) and the scale half of a rotate-and-scale (5) |
 
 `ColorLink` / `MaterialLink` are the tailor's "same colours / material on every part" switches. The record already holds each part's resolved values, so the importer ignores them.
 
-**Retail ships** use these parts: each part's CGEO, CMAT, CTEX choices and colours go straight to the material builder. Parts whose geometry has no `.mset` are skipped. A part's material falls back to its CGEO default when `Material` is not a known CMAT or Materials.Bin name. 2,121 of 2,149 retail ships carry costume colours and 1,286 carry CTEX choices. The rest (vanity shields) have no parts. **Characters** use the decoded parts the same way: 17,590 of 17,592 catalogued characters decode with parts, and every part carries its colours. The record's `ColorSkin` is the skin colour.
+The last three rows become a part's `MaterialOverrides` (`_part_overrides`), which change the named ops of its material graph (see [Materials](materials.md#what-a-costume-prefab-or-map-changes)). 10,968 of 18,925 characters and 326 of 2,612 ships use them.
+
+**Retail ships** use these parts: each part's CGEO, CMAT, CTEX choices and colours go straight to the material builder. Parts whose geometry has no `.mset` are skipped. A part's material falls back to its CGEO default when `Material` is not a known CMAT or Materials.Bin name. 2,564 of 2,612 retail ships carry costume colours and 1,638 carry CTEX choices; 39 (vanity shields) have no parts. **Characters** use the decoded parts the same way: 18,924 of 18,925 catalogued characters decode with parts, and every part carries its colours. The record's `ColorSkin` is the skin colour. **Costume props** (`/objects/`, `/turret/`, `/drones/`) are read the same way too.
 
 ### String list interpretation
 
@@ -232,87 +236,77 @@ The ship and character resolvers then apply extra rules:
 
 ## Skelinfos.Bin
 
-**Body:** inline records. `pstr name`, then a *string scan* of the next strings (`[1:8]`) for a path, with or without `.skel`, relative to `animation_library/skeletons/`. Maps the name to the canonical `.skel` file.
+**Body:** inline records (`SkelInfo`). `Name`, then `Skeleton`: the `.skel` path relative to `animation_library/skeletons/`, with or without its extension.
 
 ## Costumeskeleton.Bin
 
-**Body:** inline records. `pstr name`, then a *string scan* of `[1:10]`. Each candidate `x` is tried as `x`, `skel_x` and `x` without `_skeleton` against the `.skel` stem index. Names already resolved through Skelinfos are not overridden.
+**Body:** inline records (`PCSkeletonDef`). `Name` is the skeleton a costume or species names, and `Skeleton` is the `Skelinfos.Bin` entry it plays on. So a costume finds its `.skel` in two steps, costume skeleton → SkelInfo → file ([`core/skeletons.py`](../../core/skeletons.py)). File names are no substitute: several ships' `…_Skeleton` share one file, and following the names instead gave 16 ships the wrong skeleton and 65 none.
 
 The record also lists the FX the skeleton's wearer always runs (`Cfx_Ship_Aetherian_Costume_Spinners`, `Fxshipdamage_*`, …): a *string scan* match against `Dynfx.Bin` names. See [Dynfx.Bin](#dynfxbin-fx-spawned-costumes).
 
-When a `.skel` stem matches several files, the stem index prefers `/ground/` and penalizes `/old/`, `_test`, `/face/`, `/coredefault/` and `/space/ships/` (characters). For ships, `/space/ships/` is preferred.
+Only a name missing from both tables (a kit found by its files has none) is matched against the `.skel` file names. When a stem matches several files, the stem index prefers `/ground/` and penalizes `/old/`, `_test`, `/face/`, `/coredefault/` and `/space/ships/` (characters). For ships, `/space/ships/` is preferred.
 
 ## Objlib.Bin
 
-**Body:** inline records, read from the ParseN payload start. Each record is a **GroupDef**: a node in the object library that can hold a model and/or child group references.
+**Body:** inline records, read from the ParseN payload start. Each record is a **GroupDef**: a node in the object library that can hold a model and/or child group references. It is decoded with the client's ParseTable; `GroupDef` reaches 169 structs, and `FieldReader` skips the ones the importer has no use for. All 157,259 records decode. The fields used:
+
+| Field | Meaning |
+|---|---|
+| `nameuid`, `Name`, `Scope` | Group id, name, and folder, e.g. `Weapons/…`, `Encounters/UGC/…` |
+| `Group[]` (`GroupChild`) | Children: `nameuid`, `Name` or `DebugName` (one of the two is set), `Pos[3]` (Cryptic space, feet), `Rot[3]` (pitch, yaw, roll in radians), `VScale[3]` |
+| `Model` | The group's own model, a [Modelheaders](#modelheadersbin) name |
+| `ModelScale[3]` | Scales that model only, not the children. Set in 5,675 groups, e.g. 0.5 on `Sector_Edgesignage_01` |
+| `TexSwap[]` (`TexSwapLoad`) | Swaps `origswapname` → `repswapname`; `ismaterial` tells material swaps from texture swaps. 8,901 groups swap materials and 511 textures |
+| `MaterialProperty[]` (`MaterialNamedConstant`) | Constants of the material by op name (74 groups) |
+| `TintColorHSV0` (with `HasTint0`), `TintColorOffsetHSV0` (with `HasTintOffset0`) | Object tint: hue in degrees, saturation, value. The value may pass 1 |
+| `Animation` (`WorldAnimationProperties`) | Looping motion, below |
+| `Physical` (`WorldPhysicalProperties`) | Flags. `Visible = 0`, `EditorVisibleOnly`, `OnlyAVolume`, `OcclusionOnly` or `ShadowMapOnly`: the game does not draw the group's own model (17,368 groups). `RandomSelect`: shows one of its children (1,493 groups) |
+
+**Passing down.** Swaps, constants and tints apply to everything below a group:
+
+* Swaps chain from the inside out: a child's swap is applied first, then its parent's swap to the result (`compose_swaps`).
+* For constants and `TintColorHSV0` the innermost group wins. Tint offsets add up. The result is converted to RGB (`hsv_to_tint`) and stored as the object's colour, which the materials read as `Color0`.
+
+**Random alternatives.** The importer picks one child of a `RandomSelect` group. The pick depends on the place in the tree, so the same prefab always imports the same way, but the game's own pick can differ.
+
+**Animation** ([`core/world_anim.py`](../../core/world_anim.py)):
 
 ```
-i32   uid
-pstr  name
-u32   unknown
-pstr  scope                 e.g. "Weapons/…", "Encounters/UGC/…"
-pstr  tags
-u8    unknown[25]
-u32   child_count           (≤ 5000)
-child_count × {
-    u32  size
-    sub:
-        i32   child_uid
-        u32   unknown
-        pstr  child_name
-        f32   pos[3]        Cryptic space, feet
-        f32   rot_pyr[3]    pitch, yaw, roll (radians)
-        f32   scale[3]
-}
-tail ...                    model reference and material swaps (heuristic, below)
-```
-
-**Animation (tail + 164, decoded by hand; [`core/world_anim.py`](../../core/world_anim.py)):** `u32 present`, and if it is 1, `u32 size` (always 90) followed by a `WorldAnimationProperties` body in the plain binary encoding (see [Maps / zones](zones.md#plain-binary-encoding-dw-blobs-info-files)):
-
-```
-f32 TimeOffset              -1 in 2,751 of 2,989 groups (presumably a random phase)
+f32 TimeOffset              -1 in 2,796 of 3,088 groups (presumably a random phase)
 f32 SwayAngle[3], SwayTime[3], RotationTime[3], ScaleAmount[3], ScaleTime[3], TranslationAmount[3], TranslationTime[3]
 u8  TranslationLoop, LocalSpace
 ```
 
-2,989 groups are animated: 1,727 rotate, 873 translate, 786 sway and 376 scale. They sit in 1,444 top-level prefabs, for example every bridge kit, the ship messhalls and `Tzenkethi_Space_Asteroid_Accelerator_01`, whose `Animated_Rings#N` groups spin their rings about local Z with `RotationTime.z` of 10 / −20 / 50, 7 / −12 / 30 and 2 / −5 / 17. Maps that place such a prefab carry the same values in their `animation_entries`. This offset holds in 144,571 of 149,665 records. Almost all of the other 5,081 are generated `…&` variants with a different tail. Check `present ∈ {0, 1}` and `size == 90` before trusting it. `parse_objlib_anim` does, and also drops the ~100 blocks that do not move anything, leaving 2,883 animated groups.
+3,088 groups are animated: 1,801 rotate, 966 translate, 802 sway and 423 scale. 110 more have an `Animation` that moves nothing and are dropped. Examples are every bridge kit, the ship messhalls and `Tzenkethi_Space_Asteroid_Accelerator_01`, whose `Animated_Rings#N` groups spin their rings about local Z with `RotationTime.z` of 10 / −20 / 50, 7 / −12 / 30 and 2 / −5 / 17. Maps that place such a prefab carry the same values in their `animation_entries`.
 
-A catalog entry's `animated_parts` counts the animated groups in its expanded tree (with repeats). The **Prefabs** browser lists every non-weapon Objlib entry that is a multi-part prefab or has animated parts (`PropEntry.is_prefab`: about 39,400, 5,600 of them animated). The **Props** browser lists the rest. On import, an animated node gets an empty for its static transform, and below it one empty per kind of motion (`_Move`, `_Sway`, `_Spin`, `_Pulse`), each keyed over one period with a Cycles modifier ([`blender_io/world_anim_builder.py`](../../blender_io/world_anim_builder.py)). Spins use `REPEAT_OFFSET`, so the angle keeps growing. Axes map as in [Conventions](conventions.md#coordinate-system): Cryptic X, Y, Z become Blender X, Z, −Y.
-
-**Tail (heuristic):**
-
-* **Model:** a *string scan* of the tail, starting at byte 640 when the tail is longer than that. The first string that `Modelheaders.Bin` resolves to an `.mset` becomes the group's model.
-* **Material swaps** (only when the tail is longer than 680 bytes): starting at byte 640, step through 4-byte-aligned positions looking for `u32 size` (12 … 512) followed by `pstr original; pstr replacement`. Both names must be known materials. Swaps are inherited by child groups, and a child's own swaps override its parent's.
+A catalog entry's `animated_parts` counts the animated groups in its expanded tree (with repeats). The **Prefabs** browser lists every non-weapon Objlib entry that is a multi-part prefab or has animated parts (`PropEntry.is_prefab`: 27,808, 5,380 of them animated). The **Props** browser lists every entry that is not in category PREFABS, 76,892 in all. The 2,594 single objects with animated parts are in both. On import, an animated node gets an empty for its static transform, and below it one empty per kind of motion (`_Move`, `_Sway`, `_Spin`, `_Pulse`), each keyed over one period with a Cycles modifier ([`blender_io/world_anim_builder.py`](../../blender_io/world_anim_builder.py)). Spins use `REPEAT_OFFSET`, so the angle keeps growing. Axes map as in [Conventions](conventions.md#coordinate-system): Cryptic X, Y, Z become Blender X, Z, −Y.
 
 **Filtering and categories:**
 
-* Groups and children whose name or model contains `_coll` (but not `_collect…`, `_collar…` or `_collaps…`: Tzenkethi and Dyson Sphere collectors are real models), `_collision`, `_occluder`, `diffuse_probe`, `light_probe`, `sound_emitter` or `invisible`, or ends with `_col`, `_volume`, `_trigger` or `_spawn`, are treated as collision or helper objects and skipped.
+* A group's own model is left out when its flags hide it (above). That removes editor markers such as the seated mannequins, `Node_1ft` and `Anim_Node_Generic`, and volumes, triggers and occluders. Its children are still imported: `Room_Volume` groups hold real rooms.
+* Groups and children are also judged by name, because the flags leave about 6,000 collision proxies visible, of which the installed maps place 4. Skipped are names with `_coll` (but not `_collect…`, `_collar…`, `_collaps…`, which are real models, nor `No_Coll`, `No_Collision` and `Collision_Removal`, which mark drawn geometry), names ending in `_col`, and names with `_occluder`, `diffuse_probe`, `light_probe`, `specular_probe`, `sound_emitter` or `invisible`. The editor's light markers (`omni_light`, `spot_light`, …) are matched by model name.
 * `Encounters/UGC/…` scopes are excluded.
 * Category: **WEAPONS** if the scope is `Weapons/…` or the name starts with `wep_`. **PREFABS** if the group has children and ≥ 2 meshes. **ENVIRONMENT** otherwise.
 
-`resolve_objlib_tree` expands a group into an instance tree. It is cycle-safe and bounded by a depth limit (default 64) and a mesh-instance limit (default 25,000, the **Max Prefab Instances** setting; 0 = unlimited). In the live data the largest prefab expands to about 12,200 instances and the deepest chain is 17 levels. An `ObjlibTreeStats` passed as `stats` reports how many instances were imported and how many were cut by either limit; the prop operator turns that into a warning, and the prefab's collection records it as `sto_tree_truncated` / `sto_tree_summary`. Child transforms are converted as described in [Conventions](conventions.md#coordinate-system). Meshes that share the same `.mset`, model, LOD and swaps are instanced.
+**Not supported:** groups whose look is made at run time from `Planet`, `Building`, `DebrisField` or `Curve` structs import without that part.
+
+`resolve_objlib_tree` expands a group into an instance tree. It is cycle-safe and bounded by a depth limit (default 64) and a mesh-instance limit (default 25,000, the **Max Prefab Instances** setting; 0 = unlimited). In the live data the largest prefab expands to about 10,900 instances and the deepest chain is 17 levels. An `ObjlibTreeStats` passed as `stats` reports how many instances were imported and how many were cut by either limit; the prop operator turns that into a warning, and the prefab's collection records it as `sto_tree_truncated` / `sto_tree_summary`. Child transforms are converted as described in [Conventions](conventions.md#coordinate-system). Meshes that share the same `.mset`, model, LOD and swaps are instanced.
 
 ## Dyncostume.Bin
 
-**Body:** inline records. Dynamic or animated costume objects (drones, FX objects, …).
+**Body:** inline records (`DynCostumeInfo`). Dynamic or animated costume objects (drones, FX objects, NPCs in cutscenes, …): 397 with parts. `Name`, `SkelInfo` (a [Skelinfos](#skelinfosbin) name) and `CostumePart[]`:
 
-```
-pstr  name
-u32   file_index
-pstr  skeleton_name
-u32   part_count            (≤ 256)
-part_count × {
-    u32  size
-    sub:
-        pstr  bone          default "Base" if empty
-        pstr  attach        (unused)
-        pstr  geo_spec      "msetStem.ModelName" (or just a stem)
-        pstr  extra         used as the material if `material` is empty
-        pstr  material      "white", "none" and "default" are treated as empty
-}
-```
+| Field (`DynCostumePart`) | Meaning |
+|---|---|
+| `BoneName`, `ClickedBoneName` | Bone; the second is used if the first is empty, then `Base` |
+| `Geometry`, `Model` | `.mset` stem and the model in it. No model: the one named like the file |
+| `Material` | A `Materials.Bin` name, never a costume material. `white`, `none` and `default` mean the model's own |
+| `TextureSwap[]` | `OldTexture` → `NewTexture`. The old name is the texture the `Materials.Bin` record lists, often a `Default_*` one |
+| `UseColor[]` | `Color0` … `Color3`: RGBA, times `glow` |
 
-Parts whose `.mset` stem is not in the VFS are dropped.
+Parts whose model is neither in Modelheaders nor in the VFS are dropped.
+
+**Skin colour.** A dynamic costume stores none, and the `Color0` of its skin parts is their clothing colour. Most humanoids share their name with a player costume (156 of the 216 with skin), so the importer takes the skin colour from there. The rest stay untinted.
 
 ## Dynfx.Bin (FX-spawned costumes)
 

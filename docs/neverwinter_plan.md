@@ -47,7 +47,7 @@ Content, counted from the archive index:
 | Nested `.hogg` (zone and terrain archives) | 6,365 |
 | Zones found by `StoZoneCatalog` | 721 |
 
-Every `.Bin` database the importer reads exists in Neverwinter, including the `C2*` costume bins that STO also has. The databases are: Materials, Modelheaders, Objlib, Dyncostume, Playercostume, Species, Costumeskeleton, Skelinfos, Costumegeometry, Costumematerial, Costumetexture, Costumebone and Clientmessagesenglish.
+Every `.Bin` database the importer reads exists in Neverwinter, including the `C2*` costume bins that STO also has. The databases checked are: Materials, Modelheaders, Objlib, Dyncostume, Playercostume, Species, Costumeskeleton, Skelinfos, Costumegeometry, Costumematerial, Costumetexture, Costumebone and Clientmessagesenglish. The importer has since started to read Dynfx and Dynanimchart too (for ships only); those were not checked.
 
 Neverwinter's humanoid characters reuse STO's skeleton and animation folders: `animation_library/STO_male/Skel_StarTrekMale02.skel` and its 6,460 clips, and `STO_Female`. Creature skeletons live under `animation_library/skeletons/NW_*` and `Core_*`.
 
@@ -72,12 +72,18 @@ The 11% of character texture references that do not resolve are almost all place
 
 ### Needs per-game schemas
 
-[`tools/gen_world_schema.py`](../tools/gen_world_schema.py) ran unchanged on Neverwinter's `x64/GameClient.exe` and produced all three sets:
+[`tools/gen_world_schema.py`](../tools/gen_world_schema.py) ran unchanged on Neverwinter's `x64/GameClient.exe` and produced all three sets that existed then:
 
 ```
 python tools/gen_world_schema.py "<NW>/Live/x64/GameClient.exe" core/nw_world_schema.py world
 python tools/gen_world_schema.py "<NW>/Live/x64/GameClient.exe" core/nw_material_schema.py materials
 python tools/gen_world_schema.py "<NW>/Live/x64/GameClient.exe" core/nw_costume_schema.py costumes
+```
+
+Since then the generator has a fourth set, `objects` (`core/object_schema.py`: Objlib, Costumegeometry, Dyncostume, Costumeskeleton, Skelinfos). It has not been generated for Neverwinter, and the Objlib and character results in the table above were made before the importer used it. Generate it and repeat those two checks:
+
+```
+python tools/gen_world_schema.py "<NW>/Live/x64/GameClient.exe" core/nw_object_schema.py objects
 ```
 
 Neverwinter's schemas have the same struct names as STO's and differ in only 9 structs. Neverwinter's build lacks some fields STO added later:
@@ -100,11 +106,12 @@ What the Neverwinter schemas change:
 - **Costumes:** with STO's schema, `decode_costume` handles 1,124 of 1,500 sampled records. The rest fall back to the string scan, and fewer parts get colours (513 of 632). With Neverwinter's schema, all 1,500 decode and every part gets colours.
 - **Materials:** no visible difference in the samples, but use Neverwinter's schema for safety.
 
-The schemas are imported at module level in three places, which must take them from the active profile instead:
+The schemas are imported in these places, which must take them from the active profile instead:
 
 - [`core/material_db.py:33`](../core/material_db.py#L33): `MATERIAL_SCHEMA`
 - [`core/zones.py:32`](../core/zones.py#L32): `WORLD_SCHEMA`
-- [`core/player_costume.py:50`](../core/player_costume.py#L50): `COSTUME_SCHEMA`
+- [`core/player_costume.py:170`](../core/player_costume.py#L170): `COSTUME_SCHEMA` (inside `decode_costume`)
+- [`core/props.py:25`](../core/props.py#L25), [`core/materials.py:15`](../core/materials.py#L15) and [`core/skeletons.py:25`](../core/skeletons.py#L25) (inside `_pairs`): `OBJECT_SCHEMA`
 
 ### Decoder fixes
 
@@ -141,7 +148,7 @@ Fix: add `2` to `_SUPPORTED_COMPRESSION_FLAGS` in [`core/atrk.py`](../core/atrk.
 
 #### 3. Zones: legacy `light_entries`
 
-Neverwinter zones import 0 lights. Their cells store lights in `light_entries` (`WorldLightEntryParsed`), not `light2_entries`. For example, `Az_Dale_Dwarven_Valley` has 51 light entries and `M9_Vizeran_Tower` has 186. `WorldLight2EntryParsed.base_light_data` is the same `WorldLightEntryParsed` struct, so the existing light code in [`core/zones.py`](../core/zones.py) (around line 552) can read both lists. The `intensity` from `light2_data` defaults to 1.0.
+Neverwinter zones import 0 lights. Their cells store lights in `light_entries` (`WorldLightEntryParsed`), not `light2_entries`. For example, `Az_Dale_Dwarven_Valley` has 51 light entries and `M9_Vizeran_Tower` has 186. `WorldLight2EntryParsed.base_light_data` is the same `WorldLightEntryParsed` struct, so the existing light code in [`core/zones.py`](../core/zones.py) (around line 575) can read both lists. The `intensity` from `light2_data` defaults to 1.0.
 
 The probe also found Neverwinter cell lists that the importer does not read: `vertex_paint_color_sets` and `altpivot_entries`.
 
@@ -158,7 +165,9 @@ The probe sampled 2,000 materials per game and counted those whose every op has 
 | STO | 1,781 of 1,999 (89%) |
 | Neverwinter | 1,369 of 2,000 (68%) |
 
-Unhandled Neverwinter ops, by the number of sampled materials that use them:
+The counts below are from the probe. Since then `worldspacenormal`, `jiggle`, `cartesiantopolar` and `uniqueoffset` have been translated, and `refract`, `refractandfade`, `functioncall`, `deferreddecal*`, `waterrefract`, `screencolor*` and `outlinetexture` are approximated.
+
+Ops that were unhandled in Neverwinter, by the number of sampled materials that use them:
 
 | Op | Materials | Notes |
 |---|---|---|
@@ -201,6 +210,7 @@ class GameProfile:
     world_schema: dict
     material_schema: dict
     costume_schema: dict
+    object_schema: dict
     features: frozenset        # {"ships", "characters", "props", "prefabs", "zones", ...}
     character_classifier: Callable[[str, str], str]
 ```
@@ -215,7 +225,7 @@ Parameterize [`core/sto_install.py`](../core/sto_install.py) by profile. It is c
 
 ### Schemas
 
-Keep STO's three generated modules as they are, and add `core/nw_world_schema.py`, `core/nw_material_schema.py` and `core/nw_costume_schema.py`. Add a `--game` option to `tools/gen_world_schema.py`, or just document the commands above. Its docstring subjects say "the STO …"; make them neutral.
+Keep STO's four generated modules as they are, and add `core/nw_world_schema.py`, `core/nw_material_schema.py`, `core/nw_costume_schema.py` and `core/nw_object_schema.py`. Add a `--game` option to `tools/gen_world_schema.py`, or just document the commands above. Its docstring subjects say "the STO …"; make them neutral.
 
 ### Catalogs and caches
 
@@ -248,7 +258,7 @@ Add Neverwinter tests that skip when the install is missing, like the existing S
 | 1 | Decoder fixes: SKEL u16 bone index, ATRK flag 2, zone `light_entries`. Update the format docs. | Small | Low; STO only gains |
 | 2 | Profile layer: `GameProfile`, install detection per profile, Neverwinter schema modules, schema injection into `material_db` / `zones` / `player_costume`, preferences and panel changes, Ships tab hidden. | Medium | Medium; touches the UI caching and catalog construction |
 | 3 | Neverwinter tests that skip without the install, and an end-to-end import check in Blender 5.2 (character, prefab, zone with terrain and lights). Save renders under `E:/tests/neverwinter/`. | Small | Low |
-| 4 | Fidelity: shader ops (`worldspacenormal`, `functioncall`, `sphericalcoordsws`, `terrainnx*`, …), Neverwinter character categories, `ugc` zone filter, check the `avatars/defaults` placeholder rule. | Medium, open-ended | Low |
+| 4 | Fidelity: shader ops (`sphericalcoordsws`, `terrainnx*`, …), Neverwinter character categories, `ugc` zone filter, check the `avatars/defaults` placeholder rule. | Medium, open-ended | Low |
 
 ---
 
@@ -271,4 +281,4 @@ world_schema.WORLD_SCHEMA.clear()
 world_schema.WORLD_SCHEMA.update(runpy.run_path("nw_world.py")["WORLD_SCHEMA"])
 ```
 
-Do the same for `material_schema.MATERIAL_SCHEMA` and `costume_schema.COSTUME_SCHEMA`.
+Do the same for `material_schema.MATERIAL_SCHEMA`, `costume_schema.COSTUME_SCHEMA` and `object_schema.OBJECT_SCHEMA`.

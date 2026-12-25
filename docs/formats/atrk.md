@@ -22,7 +22,7 @@ if version >= 200:
     u32 data_size                   only when compression_flag == 0 (not used)
 else:
     u32 bone_count
-    u32 data_size                   (not used)
+    u32 data_size                   (not used; missing in the oldest layout, see below)
 
 bone_count × BoneTrack              (or CompressedBone when compression_flag == 1)
 
@@ -30,6 +30,8 @@ u32  total_frames                   optional for raw clips; if missing, max key 
 ```
 
 Sanity limits: `name_len ≤ 1024`, and bone `name_len ≤ 512`.
+
+**Oldest layout.** One clip, `core_pistol_idol.atrk`, has no marker, no `data_size` and no scale keys: the first bone's name follows `bone_count` directly, and each BoneTrack has only `pos_count` and `rot_count`. The parser recognizes it by checking whether a printable, NUL-terminated name starts where `data_size` would be.
 
 ### BoneTrack
 
@@ -49,7 +51,7 @@ Each key block is read in one call with a NumPy structured dtype. Frame numbers 
 
 ### Compressed clips (`compression_flag == 1`)
 
-About 28% of clips (4,238 of 15,302 in the Live install) use a lossy wavelet codec. Each bone stores up to nine scalar **channels**. Each channel is either a constant or a wavelet-coded curve:
+About 28% of clips (4,238 of 15,302 when counted; the current patch has 16,899) use a lossy wavelet codec. Each bone stores up to nine scalar **channels**. Each channel is either a constant or a wavelet-coded curve:
 
 | Channel | Meaning | Default when absent |
 |---|---|---|
@@ -91,8 +93,8 @@ All constants come before all animated channels. `total_frames` follows the last
 
 | Channel | Stored as | Converted to Blender as |
 |---|---|---|
-| Translation | Parent-space position, Cryptic axes, feet | `(x, -z, y) × scale`, then rotated by the **inverse of the bone's rest rotation** into bone-local space (`pose_bone.location`) |
-| Rotation | Conjugate quaternion `(x, y, z, w)` | `(w, -x, z, -y)`, normalized, with sign flips so consecutive keys stay in the same hemisphere |
+| Translation | Offset from the bone's rest position in the `.skel`, in the parent's space, Cryptic axes, feet | `(x, -z, y) × scale`, then rotated by the **inverse of the bone's rest rotation** into bone-local space (`pose_bone.location`) |
+| Rotation | Turn from the bone's rest rotation in the `.skel`, as a conjugate quaternion `(x, y, z, w)` | `(w, -x, z, -y)`, normalized, with sign flips so consecutive keys stay in the same hemisphere |
 | Scale | `(x, y, z)` | `(x, z, y)`, not multiplied by the import scale |
 
 ## Building Blender actions
@@ -105,7 +107,15 @@ All constants come before all animated channels. `total_frames` follows the last
 * Actions get a fake user so unassigned clips are kept.
 * Tracks for bones missing from the armature are skipped.
 
-`import_animations_for_armature` imports every matching clip, optionally limited to `max_animations`. When it limits the count, it prefers names with `idle`, `combat`, `walk`, `attack`, … and puts `scale_bulk`/`scale_physique` body-morph clips last. It assigns one clip as active (preferring `siegemode`/`combatmode`/`separate`, then any non-idle clip), sets the scene to 30 fps and matches the scene frame range to that clip. A depsgraph handler ([`anim_sync.py`](../../blender_io/anim_sync.py)) keeps the scene range in step whenever the user switches the active action later.
+### Bones placed by a mountpoint
+
+The rest pose a clip refers to is that of the `.skel` file. A ship's armature can hold another one, because the parts' [mountpoints](skel.md#mountpoint-overrides-ships) move some of its bones. For those bones the builder puts the way back (`sto_clip_rest`) in front of each key. A moved bone that the clip has without position or rotation keys, or whose carried part the clip has, gets one constant key instead, which puts it back at the skeleton's rest. Bones the clip does not mention stay at their mountpoint.
+
+### Frame rate
+
+Everything the importer animates is keyed for the game's 30 fps, and every import that adds such keys (rigged clips, a single `.atrk` file, prefabs and maps with looping parts) sets the scene to 30 fps and says so in its message if that changed it. Scrolling and pulsing materials follow the scene's own frame rate, so they keep their speed.
+
+`import_animations_for_armature` imports every matching clip, optionally limited to `max_animations`. When it limits the count, it prefers names with `idle`, `combat`, `walk`, `attack`, … and puts `scale_bulk`/`scale_physique` body-morph clips last. It assigns one clip as active (preferring `siegemode`/`combatmode`/`separate`, then any non-idle clip), sets the scene to 30 fps ([above](#frame-rate)) and matches the scene frame range to that clip. A depsgraph handler ([`anim_sync.py`](../../blender_io/anim_sync.py)) keeps the scene range in step whenever the user switches the active action later.
 
 ## Matching clips to a skeleton
 

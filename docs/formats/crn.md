@@ -119,7 +119,7 @@ The indices are gathered into per-block grids. The grid is padded to even dimens
 
 ### 5. DDS wrapper
 
-`_make_dds_header` writes a minimal 128-byte DDS header: caps, height, width, pixel format and linear size; `DDPF_FOURCC`; `DDSCAPS_TEXTURE`; one mip.
+`_make_dds_header` writes a minimal 128-byte DDS header: caps, height, width, pixel format and linear size; `DDPF_FOURCC`; `DDSCAPS_TEXTURE`; one mip. With `all_faces=True` a cube map keeps its six faces (see [WTEX / HTEX](wtex-htex.md#cube-maps)).
 
 ## CRC verification
 
@@ -127,4 +127,4 @@ The indices are gathered into per-block grids. The grid is padded to even dimens
 
 ## Not implemented
 
-Mips beyond level 0, multiple faces (cubemaps), DXT3, YCoCg (`DXT5_CCXY`) colour conversion, the `DXN_YX` channel swap and the speed of the pure-Python decoder on very large textures are not implemented. See the [Roadmap](../ROADMAP.md#textures-wtex--htex--crn).
+Mips beyond level 0, DXT3, YCoCg (`DXT5_CCXY`) colour conversion and the `DXN_YX` channel swap are not implemented. The game does not need the last three: its Crunch files are all format 0 (DXT1) or 2 (DXT5). The pure-Python decoder is slow on very large textures. See the [Roadmap](../ROADMAP.md#textures-wtex--htex--crn).

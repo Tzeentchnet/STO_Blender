@@ -54,12 +54,11 @@ Subobject *k* of the tile uses material set *k*. Set entry *s* blends `materials
 
 ### Terrain materials
 
-The material names resolve through Materials.Bin (`resolve_terrain_material`). 180 materials are used across all terrains, almost all with the `Terrainmaterial` template and the `TerrainMaterial_Preview` op. Its inputs are `DetailTexture`, `DetailNormalTexture`, `Scale` (`Float 2`, default 16), `SpecularValue` (default 1) and `SpecularExponent` (×128 = Blinn-Phong power, default 0.0625). Each texture input is followed by the texture's name in the record's string list. When the detail texture has the material's own name, the name is de-duplicated away. The float values are read from the record's bit stream (see [Op-input values](bin-databases.md#op-input-values)).
+The material names resolve through Materials.Bin (`resolve_terrain_material`). 180 materials are used across all terrains, almost all with the `Terrainmaterial` template and the `TerrainMaterial_Preview` op. Its inputs are `DetailTexture`, `DetailNormalTexture`, `Scale` (`Float 2`, default 16), `SpecularValue` (default 1) and `SpecularExponent` (×128 = Blinn-Phong power, default 0.0625). Each texture input is followed by the texture's name in the record's string list. The record is decoded like any other material (see [Whole records](bin-databases.md#whole-records-schema-decoded)), and a stored 0 is a real value: 77 of the 276 `Terrainmaterial` records turn their highlight off with `SpecularValue = 0`.
 
 | | Materials |
 |---|---|
-| Detail and normal texture and `Scale` decoded | 176 |
-| Textures found, `Scale` left at 16 (`Dsc_Mycelial_Ground_Dirt_Rocks_01…03_Ter`, whose record starts with a different op) | 3 |
+| Textures, `Scale` and specular values decoded | 179 |
 | Not in Materials.Bin (`Dsc_Prior_5d_Frosty_Rock_01_Ter`) | 1 |
 
 `Scale` values range from 1 to 64; 16, 10, 15, 5 and 8 are the most common. Detail textures are `*_Ter` or `*_D`, normal maps (RGB normal, specular in alpha) `*_Ns` or `*_N`.
@@ -113,7 +112,7 @@ With **Terrain** checked in the Maps options, `import_zone` builds one object pe
   * Each material *i* gets a `TerrainLayer_<i>` float corner attribute holding its weight (`compute_layer_weights`). The weights are summed over the set slots that use it, with the slot-0 remainder, and add up to 1 on every corner.
   * UV 1 becomes the `TerrainDetail` UV layer, with *t* negated (`(s, −t)`) for Blender's bottom-up images. Each layer samples its detail and normal textures through a Mapping node scaled by its `Scale`.
   * A shared **STO Terrain Layer** node group applies `detail.rgb + 2·a·tint`, or `2·tint·detail.rgb` for textures with constant alpha 1, and weights the colour, normal, specular and roughness. The mosaic and the detail textures load as **Non-Color**, because the game does this maths on raw texture values, and a Gamma 2.2 node converts the sum to linear before Base Color. Linearizing first would make the classic form about 40 % too bright and the NX form about 2.3× too dark.
-  * Each layer's normal texture has its green flipped, as for other STO normal maps (see [Materials](materials.md#the-output-op-and-the-lighting-model)): the tile binormals run along +t, which is −V of the `TerrainDetail` layer. 25 of the 31 terrain normal maps in the installed zones are DirectX style. The flip comes before the weighting, so it is exact for any sum of weights. The blended normal goes through one Normal Map node on `TerrainDetail`. Roughness is `(2 / (n + 2))^¼` for Blinn-Phong power *n*. Specular IOR Level is half the game's specular.
+  * Each layer's normal texture has its green flipped, as for other STO normal maps, and is decoded by its `.wtex` mark ([WTEX](wtex-htex.md#normal-maps)) (see [Materials](materials.md#the-output-op-and-the-lighting-model)): the tile binormals run along +t, which is −V of the `TerrainDetail` layer. 25 of the 31 terrain normal maps in the installed zones are DirectX style. The flip comes before the weighting, so it is exact for any sum of weights. The blended normal goes through one Normal Map node on `TerrainDetail`. Roughness is `(2 / (n + 2))^¼` for Blinn-Phong power *n*. Specular IOR Level is half the game's specular.
   * The object's `sto_terrain_layers` property lists `[attribute, material, scale]`.
 * **Colour Map Only**: a Principled BSDF shows the mosaic (sRGB) alone.
 * The raw blend weights are also kept as the `TerrainWeights` corner colour attribute. Each face's material set is stored in the `terrain_set` face attribute, as an index into the object's `sto_terrain_sets` custom property (a JSON list of `[materials, channels]`).

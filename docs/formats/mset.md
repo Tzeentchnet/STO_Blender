@@ -32,7 +32,7 @@ An `.mset` holds one or more named **models**. Each model has one or more **LODs
 | lod_count × (u32 offset, u32 size) | Absolute file offset and byte size of each LOD's ModelData chunk |
 | 12 bytes | **Collision mesh**: `u32 offset, u32 packed_size, u32 unknown`, all big-endian. Skipped by the importer. When non-zero (about half of all models in a 400-file sample), `offset`/`packed_size` locate a zlib blob holding a PhysX cooked triangle mesh (`NXSMESH`). The third field is not the unpacked size. See [Terrain](terrain.md#collision-tiles) for the cooked-mesh layout. |
 
-A LOD whose offset or size is `0`, or whose chunk runs past the end of the file, is skipped.
+A LOD whose offset or size is `0` is skipped. So is one whose chunk runs past the end of the file; those are counted in `MsetFile.truncated_lods`, and the file import warns about them, or fails if nothing is left.
 
 #### Model naming conventions
 
@@ -40,8 +40,8 @@ The assemblers in [`ship_assembler.py`](../../blender_io/ship_assembler.py) (`_f
 
 | Suffix | Meaning | Handling |
 |---|---|---|
-| `_hidden` | Hidden helper geometry | Skipped by default (`skip_hidden`) |
-| `_L1` … `_L4` | Separate lower-LOD *models* (in addition to per-model LOD chunks) | Skipped when importing LOD 0 |
+| `_hidden`, `_hidden_<n>`, `_coll` | Hidden copies and collision meshes | Skipped by default (`skip_hidden`), unless the file holds nothing else |
+| `_L1` … `_L4` (also `_L01`, `_L1_`) | Separate lower-LOD *models* (in addition to per-model LOD chunks) | Skipped at LOD 0. At LOD *n* each piece is imported once, as its most reduced version that is not beyond *n* (`_models_at_lod`) |
 
 ### Dependency block (`Files1`)
 
@@ -51,7 +51,7 @@ The parser searches for the ASCII tag `Files1` within the 64 bytes after `header
 "Files1"
 u32 section_size   (LE)
 u32 count          (LE)
-count × { u16 len (LE); u8 path[len]; u32 timestamp_or_hash }
+count × { pstr path; u32 timestamp }     timestamp is 0 if the source file did not exist
 ```
 
 At most 64 entries are read. The paths are exposed as `MsetFile.dependencies` and are currently informational only.
@@ -164,9 +164,9 @@ With `convert_coords=True` (the default), positions and normals are rotated Y-up
 
 `build_blender_mesh` writes everything through `foreach_set`:
 
-* All faces are triangles and are smooth-shaded.
+* All faces are triangles and are smooth-shaded. A triangle that is the back side of another one (same corners, opposite winding) gets its own copies of the vertices, because a Blender mesh cannot hold both otherwise.
 * `UVMap` (from STS) and `UVMap_2` (from STS3).
-* `Color` as a `BYTE_COLOR` attribute on the face-corner domain.
+* `Color` as a `BYTE_COLOR` attribute on the face-corner domain. A mesh without a colour stream gets a white one on the point domain.
 * Custom split normals via `normals_split_custom_set_from_vertices`. Zero-length normals are replaced with `+Z`.
 
 ## Not implemented
