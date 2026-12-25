@@ -1,4 +1,4 @@
-"""Regenerate ``core/world_schema.py`` or ``core/material_schema.py`` from a local ``GameClient.exe``.
+"""Regenerate the ``core/*_schema.py`` ParseTable modules from a local ``GameClient.exe``.
 
 The Cryptic engine compiles every struct's ParseTable into the client as a static array of
 56-byte entries ``{char *name; u64 type; u64 offset; i64 param; ParseTable *sub; u64 format;
@@ -9,15 +9,18 @@ This tool finds those tables in the PE image and writes a subset as plain Python
 closure of one set of root structs (see ``SETS``). ``world`` is what the zone importer needs
 (the world-cell structs), ``materials`` what the material importer needs (``Materials.Bin``
 records and shader templates, ``Costumetexture.Bin`` / ``Costumematerial.Bin`` records), ``costumes``
-the ``Playercostume.Bin`` records.
-Run it after a game patch changes those structs. The worldcell CRC check in ``core/zones.py`` reports when that is needed
-for zones; for materials, ``MaterialDatabase`` reports records that no longer decode.
+the ``Playercostume.Bin`` records, ``objects`` the plain-binary Objlib, Costumegeometry, Dyncostume,
+Costumeskeleton and Skelinfos records. ``GroupDef`` alone reaches 169 structs, so ``objects`` keeps
+the layouts named in ``KEEP`` only; the readers skip the other sub-structs by their stored size.
+Run it after a game patch changes those structs. Zones and materials then report records that no longer
+decode; the live-install tests check the others.
 
 Requires ``pefile`` (developer tool only; the addon itself does not need it).
 
     python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/world_schema.py
     python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/material_schema.py materials
     python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/costume_schema.py costumes
+    python tools/gen_world_schema.py "<STO>/Live/x64/GameClient.exe" core/object_schema.py objects
 """
 
 from __future__ import annotations
@@ -52,6 +55,26 @@ SETS = {
         "COSTUME_SCHEMA",
         "the STO player-costume structs (``Playercostume.Bin`` records)",
     ),
+    "objects": (
+        ("GroupDef", "PCGeometryDef", "DynCostumeInfo", "PCSkeletonDef", "SkelInfo"),
+        "OBJECT_SCHEMA",
+        "the STO object-library, costume-geometry, dyn-costume and skeleton structs",
+    ),
+}
+# Sets whose sub-structs are limited to these layouts; a field of any other struct type gets no
+# sub-struct name, and the plain-binary readers skip it by size.
+KEEP = {
+    "objects": {
+        "GroupChild",
+        "MaterialNamedConstant",
+        "TexSwapLoad",
+        "WorldAnimationProperties",
+        "WorldPhysicalProperties",
+        "DynCostumePart",
+        "DynCostumePartTextureSwap",
+        "DynCostumePartColorSwap",
+        "DisplayMessage",
+    },
 }
 HEADER_TYPE = 0x0400000000000000
 ENTRY = 56
@@ -136,6 +159,15 @@ def main(exe: str, out_path: str, set_name: str = "world") -> None:
     roots, var_name, subject = SETS[set_name]
     img = PeImage(exe)
     tables = find_tables(img)
+    keep = KEEP.get(set_name)
+
+    def sub_name_of(sub: int, typ: int) -> str:
+        """Name of a field's sub-struct, or "" if it has none or it is left out of this set."""
+        if not sub or sub not in tables or (typ & 0xFF) not in (0x14, 0x15):
+            return ""
+        name = tables[sub][0]
+        return name if keep is None or name in keep else ""
+
     by_name: Dict[str, int] = {}
     for va, (nm, _sz, _cols) in tables.items():
         by_name.setdefault(nm, va)
@@ -151,7 +183,7 @@ def main(exe: str, out_path: str, set_name: str = "world") -> None:
             continue
         needed[nm] = va
         for _f, typ, _p, sub in cols[1:]:
-            if sub and sub in tables and (typ & 0xFF) in (0x14, 0x15):
+            if sub_name_of(sub, typ):
                 stack.append(sub)
 
     lines = [
@@ -171,8 +203,7 @@ def main(exe: str, out_path: str, set_name: str = "world") -> None:
         _n, size, cols = tables[va]
         lines.append(f"    {nm!r}: ({size}, (")
         for f, typ, param, sub in cols:
-            sub_name = tables[sub][0] if (sub and sub in tables and (typ & 0xFF) in (0x14, 0x15)) else ""
-            lines.append(f"        ({f!r}, {typ:#x}, {param}, {sub_name!r}),")
+            lines.append(f"        ({f!r}, {typ:#x}, {param}, {sub_name_of(sub, typ)!r}),")
         lines.append("    )),")
     lines.append("}")
     lines.append("# fmt: on")

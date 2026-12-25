@@ -10,13 +10,17 @@ from .cryptic_bin import iter_inline_records, read_parsen_files1, read_pstr
 from .hogg import StoVfs
 
 
+# (x, y, z, pitch, yaw, roll): where a part's bone sits in the part that carries it, in radians.
+Mountpoint = Tuple[float, float, float, float, float, float]
+
+
 class StoModelHeaders:
     """Lazily indexes per-model bone name tables and mountpoints from Modelheaders.Bin and Costumebone.Bin."""
 
     def __init__(self, vfs: StoVfs) -> None:
         self.vfs = vfs
         self._bones_by_key: Dict[str, List[str]] = {}
-        self._mountpoints_by_key: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+        self._mountpoints_by_key: Dict[str, Dict[str, Mountpoint]] = {}
         self._model_to_mset: Dict[str, Tuple[str, str]] = {}
         self._costume_to_skel_bone: Dict[str, str] = {}
         self._loaded = False
@@ -73,7 +77,7 @@ class StoModelHeaders:
             if ap_cnt > 1024:
                 continue
             ok = True
-            mps: Dict[str, Tuple[float, float, float]] = {}
+            mps: Dict[str, Mountpoint] = {}
             for _ in range(ap_cnt):
                 if q + 4 > len(rec):
                     ok = False
@@ -89,7 +93,9 @@ class StoModelHeaders:
                     fl = struct.unpack_from("<9f", sub, sq)
                     mp_key = ap_name[11:].strip().lower()
                     if mp_key:
-                        mps[mp_key] = (float(fl[3]), float(fl[4]), float(fl[5]))
+                        # Rotation (pitch, yaw, roll), position, scale. The scale is 1 except on a few
+                        # hundred parts, where what it applies to is not known: it is left out.
+                        mps[mp_key] = tuple(float(x) for x in (*fl[3:6], *fl[0:3]))  # type: ignore[assignment]
                 q = sub_end
             if not ok:
                 continue
@@ -170,8 +176,8 @@ class StoModelHeaders:
                 return hit
         return None
 
-    def get_mountpoints(self, model_name: str, mset_stem: str = "") -> Dict[str, Tuple[float, float, float]]:
-        """Return `{bone_lower: (x, y, z)}` Cryptic mountpoint positions for a model, if known."""
+    def get_mountpoints(self, model_name: str, mset_stem: str = "") -> Dict[str, Mountpoint]:
+        """Return `{bone_lower: (x, y, z, pitch, yaw, roll)}` Cryptic mountpoints of a model, if known."""
         self.ensure_loaded()
         m_low = model_name.strip().lower()
         s_low = mset_stem.strip().lower()

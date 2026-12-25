@@ -55,7 +55,7 @@ def test_wtex_and_crn_decoding():
             # Ensure 2K texture decodes quickly after bit_buf masking fix
             assert dt < 4.0, f"{path} took too long: {dt:.2f}s"
 
-        # Normal map Z-reconstruction check
+        # A plain RGB normal map (no DXT5nm mark in the header) keeps its stored vectors
         norm_tex = decode_texture_bytes(
             vfs.read_bytes("texture_library/costumes/Ships/Fed/Winpods/26th_Century/Ship_Fed_Nacelle_Glass_26C_N.wtex"),
             source_path="Ship_Fed_Nacelle_Glass_26C_N.wtex",
@@ -63,7 +63,8 @@ def test_wtex_and_crn_decoding():
         assert norm_tex.is_normal_map
         xyz = norm_tex.rgba[:, :, :3] * 2.0 - 1.0
         n_lens = np.linalg.norm(xyz, axis=2)
-        assert np.allclose(n_lens, 1.0, atol=0.05)
+        assert norm_tex.dxt5nm is False
+        assert np.allclose(n_lens, 1.0, atol=0.1)
     finally:
         vfs.close()
 
@@ -91,3 +92,21 @@ def test_crn_transcode_matches_crnlib_reference():
             assert hashlib.sha256(dds[128:]).hexdigest() == expected, path
     finally:
         vfs.close()
+
+
+def test_normal_map_mark_decides_how_z_is_rebuilt():
+    from STO_Blender.core.wtex import _reconstruct_normal_z
+
+    # A nearly flat RGB normal map: its blue hardly varies, which must not be taken for "no Z stored".
+    flat = np.ones((4, 4, 4), np.float32) * np.array([0.5, 0.5, 1.0, 1.0], np.float32)
+    flat[0, 0, :2] = (0.6, 0.45)
+    assert _reconstruct_normal_z(flat, False) is flat
+    # DXT5nm: X is in alpha, red and blue are empty.
+    packed = np.zeros((4, 4, 4), np.float32)
+    packed[..., 1], packed[..., 3] = 0.5, 0.8
+    out = _reconstruct_normal_z(packed, True)
+    assert np.allclose(out[0, 0], (0.8, 0.5, 0.9, 1.0), atol=1e-6)
+    # Marked plain but with an empty blue: two channels.
+    rg = np.zeros((4, 4, 4), np.float32)
+    rg[..., 0], rg[..., 1] = 0.8, 0.5
+    assert np.allclose(_reconstruct_normal_z(rg, False)[0, 0], (0.8, 0.5, 0.9, 1.0), atol=1e-6)

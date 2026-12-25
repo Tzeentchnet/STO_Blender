@@ -77,6 +77,21 @@ def test_reads_and_verifies_raw_and_compressed_entries():
     assert arc.find_corrupt_entries() == []
 
 
+def test_free_slots_are_not_entries():
+    blob = bytearray(build_hogg(FILES))
+    struct.pack_into("<I", blob, 24 + 1024 + 32 + 8, 0xFFFFFFFF)  # the size of the first file's slot
+    arc = HoggArchive.from_bytes(bytes(blob))
+    assert list(arc.entries) == ["texture_library/a/b.wtex"]
+    assert arc.find_corrupt_entries() == []
+
+
+def test_cut_off_archive_is_an_error_not_an_empty_archive():
+    blob = build_hogg(FILES)
+    (names_at,) = struct.unpack_from("<Q", blob, 24 + 1024)  # the first slot holds the file names
+    with pytest.raises(ValueError, match="cut off"):
+        HoggArchive.from_bytes(blob[: names_at + 4])
+
+
 def test_checksum_mismatch_is_reported():
     arc = HoggArchive.from_bytes(build_hogg(FILES, bad_checksum=("Bin/One.Bin",)))
     entry = arc.entries["bin/one.bin"]

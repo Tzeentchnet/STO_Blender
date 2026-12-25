@@ -19,6 +19,7 @@ import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..core.hogg import StoVfs
+from ..core.material_db import MaterialOverrides
 from ..core.materials import StoMaterialResolver
 from ..core.ships import ShipKitSkin, ShipPartSpec
 from ..core.vanity_shields import VanityShield, costume_bone_key
@@ -45,7 +46,8 @@ def tag_part_object(obj, mset_path: str, model_name: str, slot_materials: Sequen
 
 def _style_row(spec: ShipPartSpec) -> list:
     colors = [list(c) for c in spec.colors] if spec.colors else None
-    return [spec.material_name, list(spec.ctex_names), colors]
+    row = [spec.material_name, list(spec.ctex_names), colors]
+    return row + [spec.overrides.to_json()] if spec.overrides else row
 
 
 def encode_kit_skins(skins: Sequence[ShipKitSkin]) -> str:
@@ -207,9 +209,10 @@ def apply_kit_skin(
             changed += toggled
             continue
         row = by_path.get(key)
-        material, ctexs, colors = row if row is not None else ("", [], None)
+        material, ctexs, colors = row[:3] if row is not None else ("", [], None)
+        overrides = MaterialOverrides.from_json(row[3]) if row is not None and len(row) > 3 else None
         if vanity_bones and costume_bone_key(_part_costume_bone(obj, resolver)) in vanity_bones:
-            material, ctexs, colors = vanity["material"], [], None
+            material, ctexs, colors, overrides = vanity["material"], [], None, None
         tint = tuple(tuple(int(v) for v in c) for c in colors) if colors else None
         mat_map = resolve_and_build_materials(
             slot_names,
@@ -224,6 +227,7 @@ def apply_kit_skin(
             tex_cache=tex_cache,
             preferred_ctexs=tuple(ctexs),
             tint_colors=tint,
+            overrides=overrides,
         )
         slots = obj.data.materials
         swapped = False

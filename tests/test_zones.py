@@ -292,6 +292,51 @@ def test_live_genesis_zone_imports_from_generated_layer():
         vfs.close()
 
 
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_damaged_layer_or_cell_does_not_stop_the_zone(monkeypatch):
+    from STO_Blender.core.modelheaders import StoModelHeaders
+    from STO_Blender.core.zones import StoZoneCatalog
+
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        cat = StoZoneCatalog(vfs, StoModelHeaders(vfs))
+        cat.ensure_loaded()
+        # Any installed map with a mid-sized default layer.
+        z = min(
+            (z for z in cat.zones if z.layer_sizes.get("default", 0) > 200_000),
+            key=lambda z: z.layer_sizes["default"],
+            default=None,
+        )
+        if z is None:
+            pytest.skip("no such map in this install")
+        whole = cat.load_zone(z, layers=["default"])
+        assert whole.placements
+        read = vfs.read_bytes
+
+        def damaged(change):
+            def read_bytes(p, *a, **kw):
+                data = read(p, *a, **kw)
+                return change(data) if p.lower().endswith("world_default_entries.hogg") else data
+
+            return read_bytes
+
+        # An archive cut off in its header: nothing of the layer is left, but there is a warning.
+        monkeypatch.setattr(vfs, "read_bytes", damaged(lambda d: d[:20]))
+        zone = cat.load_zone(z, layers=["default"])
+        assert not zone.placements and any("damaged" in w for w in zone.warnings)
+        # A cut-off archive has lost its file names, which come last.
+        monkeypatch.setattr(vfs, "read_bytes", damaged(lambda d: d[: len(d) * 2 // 3]))
+        zone = cat.load_zone(z, layers=["default"])
+        assert not zone.placements and any("cut off" in w for w in zone.warnings)
+        # Unreadable data in the middle costs only the cells that are there.
+        bad = bytes(64)
+        monkeypatch.setattr(vfs, "read_bytes", damaged(lambda d: d[: len(d) // 2] + bad + d[len(d) // 2 + 64 :]))
+        zone = cat.load_zone(z, layers=["default"])
+        assert 0 < len(zone.placements) < len(whole.placements) and len(zone.warnings) > len(whole.warnings)
+    finally:
+        vfs.close()
+
+
 # --- volumes, interactables, emitters ------------------------------------------------------
 
 

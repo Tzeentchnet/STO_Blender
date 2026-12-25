@@ -55,13 +55,6 @@ DEFAULT_DETAIL_SCALE = 16.0
 DEFAULT_SPECULAR_VALUE = 1.0
 DEFAULT_SPECULAR_EXPONENT = 0.0625  # x128 = Phong exponent 8
 
-# Materials.Bin op-input value entries: a 13-bit header whose first 10 bits (stream order) are
-# 1011101100, then one ``01`` + f32 pair per component, closed by ``00`` (no components = default).
-_OP_INPUT_HEADER = int("1011101100"[::-1], 2)
-_OP_INPUT_HEADER_BITS = 13
-_OP_INPUTS_START = 50  # bit of the first op-input entry in a Terrainmaterial record
-_FLOAT_OP_INPUTS = {"Scale": 2, "SpecularValue": 1, "SpecularExponent": 1}
-
 _ARCHIVE_RE = re.compile(r"^terrain_(.+?)_(light_models|models|atlases)_(\d+)\.hogg$")
 _TILE_RE = re.compile(r"^x(-?\d+)_z(-?\d+)\.(mset|atl|color)$", re.IGNORECASE)
 
@@ -146,7 +139,7 @@ class TerrainMaterialDef:
     scale: Tuple[float, float] = (DEFAULT_DETAIL_SCALE, DEFAULT_DETAIL_SCALE)
     specular_value: float = DEFAULT_SPECULAR_VALUE
     specular_exponent: float = DEFAULT_SPECULAR_EXPONENT
-    scale_decoded: bool = False  # False when the record could not be read and defaults are used
+    scale_decoded: bool = False  # False when the material is unknown and defaults are used
 
 
 @dataclass(slots=True)
@@ -218,80 +211,34 @@ def parse_atl_bytes(data: bytes) -> TerrainAtlas:
     return TerrainAtlas(materials=mats, sets=sets, model_records=records)
 
 
-def decode_leading_float_inputs(bits: int, bit_count: int, input_names: Sequence[str]) -> Dict[str, Tuple[float, ...]]:
-    """Read the values of the float op inputs at the start of a material record's op-input list.
-
-    ``input_names`` are the strings that follow the op name in the record's string list (for
-    example ``["SpecularExponent", "SpecularValue", "Scale", "DetailTexture", ...]``). Values are
-    stored in the same order. Only float inputs (``_FLOAT_OP_INPUTS``) have a known layout, so the
-    walk stops at the first other input. An input stored with no components maps to ``()`` (it keeps
-    the op's default). Checked on all 270 ``Terrainmaterial`` records: every header matches.
-    """
-    out: Dict[str, Tuple[float, ...]] = {}
-    p = _OP_INPUTS_START
-    for name in input_names:
-        if name not in _FLOAT_OP_INPUTS:
-            break
-        if p + _OP_INPUT_HEADER_BITS > bit_count or (bits >> p) & 0x3FF != _OP_INPUT_HEADER:
-            break
-        p += _OP_INPUT_HEADER_BITS
-        comps: List[float] = []
-        while p + 2 <= bit_count:
-            code = (bits >> p) & 3
-            p += 2
-            if code == 0:
-                break
-            if code != 1 or p + 32 > bit_count:
-                return out
-            comps.append(struct.unpack("<f", struct.pack("<I", (bits >> p) & 0xFFFFFFFF))[0])
-            p += 32
-        out[name] = tuple(comps)
-    return out
-
-
-def _texture_after(strings: Sequence[str], label: str, resolve) -> Optional[str]:
-    """Texture named right after ``label`` in a record's string list (resolved to an archive path)."""
-    try:
-        i = strings.index(label, 4)
-    except ValueError:
-        return None
-    if i + 1 < len(strings):
-        return resolve(strings[i + 1])
-    return None
-
-
 def resolve_terrain_material(resolver, name: str, *, prefer_htex: bool = True) -> TerrainMaterialDef:
     """Look up a terrain material (an ``.Atl`` material name) in Materials.Bin.
 
-    ``resolver`` is a :class:`core.materials.StoMaterialResolver`. A Terrainmaterial record lists
-    the op name, then its inputs in any order, each texture input followed by the texture's name.
-    The record's strings are de-duplicated, so a detail texture named exactly like the material
-    is not repeated: ``DetailTexture`` is then followed by the next input name.
+    ``resolver`` is a :class:`core.materials.StoMaterialResolver`. A ``Terrainmaterial`` record gives its
+    one shader op two textures, a scale and two specular values; a stored 0 is a real value (77 of the
+    276 materials turn the highlight off that way).
     """
     mdef = TerrainMaterialDef(name=name)
 
     def resolve(stem: str) -> Optional[str]:
         return resolver.resolve_texture_vpath(stem, prefer_htex=prefer_htex) if stem else None
 
-    rec = resolver.materials_bin_record(name)
-    strings: List[str] = list(rec[0]) if rec else []
-    if len(strings) >= 4 and strings[2].lower() == "terrainmaterial":
-        mdef.detail_texture = _texture_after(strings, "DetailTexture", resolve) or resolve(name)
-        mdef.normal_texture = _texture_after(strings, "DetailNormalTexture", resolve)
-        bits, bit_count = rec[1]
-        vals = decode_leading_float_inputs(bits, bit_count, strings[4:])
-        if "Scale" in vals:
-            sc = vals["Scale"]
-            if sc:
-                mdef.scale = (sc[0], sc[1] if len(sc) > 1 else sc[0])
+    graph = resolver.material_graph(name, as_costume=False)
+    op = next((o for o in graph.ops.values() if o.op_type == "terrainmaterial_preview"), None) if graph else None
+    if op is not None:
+        mdef.detail_texture = resolve(op.textures.get("detailtexture", ""))
+        mdef.normal_texture = resolve(op.textures.get("detailnormaltexture", ""))
+        scale = op.values.get("scale", ())
+        if scale and all(scale):
+            mdef.scale = (scale[0], scale[-1])
             mdef.scale_decoded = True
-        if vals.get("SpecularValue"):
-            mdef.specular_value = vals["SpecularValue"][0]
-        if vals.get("SpecularExponent"):
-            mdef.specular_exponent = vals["SpecularExponent"][0]
+        if op.values.get("specularvalue"):
+            mdef.specular_value = op.values["specularvalue"][0]
+        if op.values.get("specularexponent"):
+            mdef.specular_exponent = op.values["specularexponent"][0]
     else:
-        # Other templates (a handful): take the first colour and normal textures the record names.
-        for s in strings[2:] or [name]:
+        # Other templates (a handful): take the first colour and normal textures the material names.
+        for s in (graph.texture_names() if graph is not None else None) or [name]:
             vp = resolve(s)
             if vp is None:
                 continue
@@ -394,10 +341,15 @@ def list_terrain_blocks(vfs: StoVfs, zone_path: str) -> List[TerrainBlockInfo]:
     return sorted((b for b in blocks.values() if b.model_lods), key=lambda b: (b.name != "default", b.name))
 
 
-def _open_nested(vfs: StoVfs, path: str) -> Optional[HoggArchive]:
+def _open_nested(vfs: StoVfs, path: str, warnings: List[str]) -> Optional[HoggArchive]:
     if not vfs.exists(path):
         return None
-    return HoggArchive.from_bytes(vfs.read_bytes(path), path.rsplit("/", 1)[-1])
+    name = path.rsplit("/", 1)[-1]
+    try:
+        return HoggArchive.from_bytes(vfs.read_bytes(path), name)
+    except Exception as exc:  # noqa: BLE001 - a damaged archive must not abort the map
+        warnings.append(f"{name} is damaged: {exc!r}")
+        return None
 
 
 def _tile_entries(arc: HoggArchive) -> Dict[Tuple[int, int, str], object]:
@@ -430,11 +382,14 @@ def load_terrain(
         lod = min(info.model_lods, key=lambda v: abs(v - lod))
         result.lod = lod
 
-    models = _open_nested(vfs, f"{base}terrain_{block}_models_{lod}.hogg")
-    atlases = _open_nested(vfs, f"{base}terrain_{block}_atlases_{lod}.hogg") if (load_atlases or load_colors) else None
+    models = _open_nested(vfs, f"{base}terrain_{block}_models_{lod}.hogg", result.warnings)
     if models is None:
-        result.warnings.append(f"missing terrain_{block}_models_{lod}.hogg")
+        if not result.warnings:
+            result.warnings.append(f"missing terrain_{block}_models_{lod}.hogg")
         return result
+    atlases = None
+    if load_atlases or load_colors:
+        atlases = _open_nested(vfs, f"{base}terrain_{block}_atlases_{lod}.hogg", result.warnings)
     atlas_entries = _tile_entries(atlases) if atlases is not None else {}
 
     try:

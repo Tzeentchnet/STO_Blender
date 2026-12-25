@@ -17,12 +17,12 @@ from STO_Blender.blender_io.terrain_builder import (
 )
 from STO_Blender.core.dds import decode_bc1
 from STO_Blender.core.hogg import HoggArchive, StoVfs, autodetect_piggs_dir
+from STO_Blender.core.material_db import GraphOp, MaterialGraph
 from STO_Blender.core.terrain import (
     ATL_MAGIC,
     TerrainLoadResult,
     TerrainTile,
     build_color_mosaic,
-    decode_leading_float_inputs,
     decode_color_map,
     list_terrain_blocks,
     load_terrain,
@@ -140,75 +140,39 @@ def test_merge_welds_shared_tile_edges():
     assert len(unwelded["positions"]) == 12
 
 
-class _BitWriter:
-    """LSB-first bit stream, as Materials.Bin records store it."""
-
-    def __init__(self):
-        self.value = 0
-        self.n = 0
-
-    def put(self, v: int, bits: int):
-        self.value |= (v & ((1 << bits) - 1)) << self.n
-        self.n += bits
-
-    def put_stream(self, s: str):  # bits in stream order
-        for ch in s:
-            self.put(int(ch), 1)
-
-    def op_input(self, floats, tail="000"):
-        self.put_stream("1011101100" + tail)  # 13-bit header
-        for f in floats:
-            self.put(1, 2)
-            self.put(struct.unpack("<I", struct.pack("<f", f))[0], 32)
-        self.put(0, 2)
-
-
-def _material_bits(entries):
-    w = _BitWriter()
-    w.put(0x1234567, 50)  # record preamble (string-index list etc.)
-    for floats in entries:
-        w.op_input(floats)
-    w.put(0b1011, 30)  # whatever follows (texture inputs)
-    return w.value, w.n
-
-
-def test_decode_leading_float_inputs():
-    bits, n = _material_bits([[0.04], [], [7.0, 7.0]])
-    vals = decode_leading_float_inputs(bits, n, ["SpecularExponent", "SpecularValue", "Scale", "DetailTexture"])
-    assert vals["SpecularExponent"] == pytest.approx((0.04,))
-    assert vals["SpecularValue"] == ()  # stored without components: op default
-    assert vals["Scale"] == (7.0, 7.0)
-    # The walk stops at the first non-float input and at a bad header.
-    assert decode_leading_float_inputs(bits, n, ["DetailTexture", "Scale"]) == {}
-    assert decode_leading_float_inputs(bits << 1, n + 1, ["SpecularExponent"]) == {}
-
-
 class _FakeTerrainResolver:
-    def __init__(self, records, textures):
-        self.records = records
+    def __init__(self, graphs, textures):
+        self.graphs = graphs
         self.textures = {t.lower(): f"Texture_Library/Terrain/{t}.Htex" for t in textures}
 
-    def materials_bin_record(self, name):
-        return self.records.get(name)
+    def material_graph(self, name, **_kw):
+        return self.graphs.get(name)
 
     def resolve_texture_vpath(self, stem, prefer_htex=True):
         return self.textures.get(stem.strip().lower())
 
 
-def test_resolve_terrain_material_reads_textures_and_scale():
-    bits = _material_bits([[8.0, 8.0], [0.5], [0.04]])
-    strings = [
-        "Materials/Terrain_Materials/Rock_Ter.Material", "Rock_Ter", "Terrainmaterial", "Terrainmaterial_Preview1",
-        "Scale", "SpecularValue", "SpecularExponent", "DetailTexture", "DetailNormalTexture", "Rock_Ter_Ns", "Rock",
-    ]
-    res = _FakeTerrainResolver({"Rock_Ter": (strings, bits)}, ["Rock_Ter", "Rock_Ter_Ns"])
+def test_resolve_terrain_material_reads_textures_scale_and_specular():
+    def graph(**values):
+        op = GraphOp(
+            name="Terrainmaterial_Preview1",
+            op_type="terrainmaterial_preview",
+            values=values,
+            textures={"detailtexture": "Rock_Ter", "detailnormaltexture": "Rock_Ter_Ns"},
+        )
+        return MaterialGraph(material="Rock_Ter", template="Terrainmaterial", ops={"p": op}, output="")
+
+    lit = graph(scale=(8.0, 8.0), specularvalue=(0.5,), specularexponent=(0.04,))
+    matt = graph(scale=(8.0, 8.0), specularvalue=(0.0,), specularexponent=(0.0,))
+    res = _FakeTerrainResolver({"Rock_Ter": lit, "Matt_Ter": matt}, ["Rock_Ter", "Rock_Ter_Ns"])
     mdef = resolve_terrain_material(res, "Rock_Ter")
-    # "DetailTexture" is followed by another input name: the texture is named like the material
-    # and was de-duplicated out of the record's string list.
     assert mdef.detail_texture.endswith("Rock_Ter.Htex")
     assert mdef.normal_texture.endswith("Rock_Ter_Ns.Htex")
     assert mdef.scale == (8.0, 8.0) and mdef.scale_decoded
     assert mdef.specular_value == pytest.approx(0.5) and mdef.specular_exponent == pytest.approx(0.04)
+    # A stored 0 is a value, not "use the default"
+    mdef = resolve_terrain_material(res, "Matt_Ter")
+    assert mdef.specular_value == 0.0 and mdef.specular_exponent == 0.0
 
     missing = resolve_terrain_material(_FakeTerrainResolver({}, []), "Unknown_Ter")
     assert missing.detail_texture is None and missing.scale == (16.0, 16.0) and not missing.scale_decoded
@@ -319,6 +283,7 @@ def test_live_terrain_materials_and_weights():
             mdef = resolve_terrain_material(res, name)
             assert mdef.scale_decoded and mdef.scale == (scale, scale), name
             assert mdef.detail_texture and mdef.normal_texture, name
+        assert resolve_terrain_material(res, "Core_Forest_Dirt_01_Ter").specular_value == 0.0
         # Detail texture named like the material (de-duplicated from the record's strings).
         lava = resolve_terrain_material(res, "New_Romulus_Lava_Rock_01_Ter")
         assert lava.detail_texture.lower().rsplit("/", 1)[-1].startswith("new_romulus_lava_rock_01_ter.")

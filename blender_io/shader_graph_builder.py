@@ -5,6 +5,9 @@ shader ops ending in an ``Output`` op. This module translates each op into Blend
 its HLSL in ``shaders/d3d/ops/<op>.phl`` (shipped with the client), then maps the ``Output`` op's
 inputs onto a Principled BSDF the way ``output.phl`` and ``standard.lightingmodel`` combine them.
 
+An op without a translation gives 0 rather than one of its inputs, unless an input is clearly the same
+kind of value (``GraphTranslator._unsupported``); the material lists it in ``sto_approximated_ops``.
+
 Values are float4, as in the shaders. Each value is held as an ``xyz`` part (a 3-tuple or a vector
 socket) and a ``w`` part (a float or a float socket), built lazily, so a channel nobody reads
 creates no nodes, and constant sub-expressions are folded in Python.
@@ -16,12 +19,14 @@ the same convention as the terrain shader (see ``docs/formats/terrain.md``).
 
 from __future__ import annotations
 
+import colorsys
 import logging
 import math
 from collections import Counter
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..core.material_db import (
+    GFX_NO_TINT,
     REFLECTION_NONE,
     GraphOp,
     MaterialGraph,
@@ -104,6 +109,9 @@ class Val:
 
 
 ZERO = (0.0, 0.0, 0.0)
+
+# Inputs that may stand in for the output of an op without a translation (``_unsupported``).
+_PASS_THROUGH_INPUTS = ("a", "input", "diffuse", "value", "texturein", "color", "colorinput", "unlitcolor", "normal")
 
 # TimeGradient ops follow the game's time of day, held in this scene custom property (hours, 0..24).
 TIME_OF_DAY_PROP = "sto_time_of_day"
@@ -260,10 +268,16 @@ class GraphTranslator:
                 return a
             if op == "MULTIPLY" and a == (1.0, 1.0, 1.0):
                 return b
+            if op == "MULTIPLY" and (a == ZERO or b == ZERO):
+                return ZERO
             if op in ("ADD", "SUBTRACT") and b == ZERO:
                 return a
             if op == "ADD" and a == ZERO:
                 return b
+        elif op == "MULTIPLY_ADD":
+            a, b, c = args
+            if a == ZERO or b == ZERO:
+                return c
         n = self._new("ShaderNodeVectorMath")
         n.operation = op
         for i, a in enumerate(args):
@@ -291,8 +305,14 @@ class GraphTranslator:
                 return a
             if op == "MULTIPLY" and a == 1.0:
                 return b
+            if op == "MULTIPLY" and (a == 0.0 or b == 0.0):
+                return 0.0
             if op in ("ADD", "SUBTRACT") and b == 0.0:
                 return a
+        elif op == "MULTIPLY_ADD" and not clamp:
+            a, b, c = args
+            if a == 0.0 or b == 0.0:
+                return c
         n = self._new("ShaderNodeMath")
         n.operation = op
         n.use_clamp = clamp
@@ -414,18 +434,37 @@ class GraphTranslator:
         return self._uv_projection
 
     def time(self) -> Val:
-        """Seconds, driven by the scene frame (the game's looping global timer)."""
+        """Seconds, driven by the scene frame (the game's looping global timer).
+
+        The driver reads the scene's frame rate, so the speed stays right when it changes later.
+        """
         if self._time is None:
             node = self._new("ShaderNodeValue", "Time (s)")
             sock = node.outputs[0]
             try:
                 fcurve = sock.driver_add("default_value")
                 fcurve.driver.type = "SCRIPTED"
-                fcurve.driver.expression = f"frame / {self.fps:g}"
+                fcurve.driver.expression = self._time_expression(fcurve.driver)
             except Exception:  # noqa: BLE001 - drivers unavailable: static time 0
                 sock.default_value = 0.0
             self._time = self.v_scalar(sock)
         return self._time
+
+    def _time_expression(self, driver) -> str:
+        try:
+            import bpy
+
+            scene = bpy.context.scene
+            for name, path in (("fps", "render.fps"), ("base", "render.fps_base")):
+                var = driver.variables.new()
+                var.name = name
+                var.type = "SINGLE_PROP"
+                var.targets[0].id_type = "SCENE"
+                var.targets[0].id = scene
+                var.targets[0].data_path = path
+            return "frame * base / fps"
+        except Exception:  # noqa: BLE001 - no scene: the frame rate at import
+            return f"frame / {self.fps:g}"
 
     def time_gradient(self, start, start_fade, end, end_fade, minimum, maximum):
         """A Value node driven by the scene's time of day (``TIME_OF_DAY_PROP``, hours)."""
@@ -455,13 +494,23 @@ class GraphTranslator:
     def color0(self) -> Val:
         """``Color0`` (``getColor0`` in ``vs_inc.hlsl``): the object colour times the vertex colour.
 
-        The object colour is costume colour 0 when the costume supplies colours, else white.
+        The object colour is Blender's own (Object > Viewport Display > Color), white by default: maps
+        and prefabs put the game's object tint there, so one material serves every tint. A costume
+        multiplies its colour 0 in. ``NoTint`` materials (``DISABLE_TINT``) get plain white.
         """
         if self._color0 is None:
+            if self.graph.gfx_flags & GFX_NO_TINT:
+                self._color0 = Val.splat(1.0)
+                return self._color0
             node = self._new("ShaderNodeAttribute", "Color0 (vertex colour)")
             node.attribute_type = "GEOMETRY"
             node.attribute_name = VERTEX_COLOR_NAME
-            vcol = Val(node.outputs["Vector"], node.outputs["Alpha"])
+            obj = self._new("ShaderNodeObjectInfo", "Color0 (object colour)")
+            vcol = self.v_bin(
+                "MULTIPLY",
+                Val(node.outputs["Vector"], node.outputs["Alpha"]),
+                Val(obj.outputs["Color"], obj.outputs["Alpha"]),
+            )
             if self.tint_colors and tuple(self.tint_colors[0]) != (1.0, 1.0, 1.0, 1.0):
                 vcol = self.v_bin("MULTIPLY", vcol, Val.const(self.tint_colors[0]))
             self._color0 = vcol
@@ -504,7 +553,7 @@ class GraphTranslator:
             handler = _HANDLERS.get(op.op_type)
             v = handler(self, op, output) if handler is not None else None
             if v is None:
-                v = self._unsupported(op)
+                v = self._unsupported(op, output)
             if op.defn is not None:
                 odef = op.defn.outputs.get(output)
                 if odef is not None and odef[1] == 1:
@@ -515,15 +564,27 @@ class GraphTranslator:
         self._cache[key] = v
         return v
 
-    def _unsupported(self, op: GraphOp) -> Val:
-        """Pass the op's main input through (or 0) for op types without a translation."""
+    def _unsupported(self, op: GraphOp, output: str) -> Val:
+        """The value of an op type without a translation: a like-for-like input, else 0.
+
+        An input stands in for the output only when it is the same kind of value: ``x_in`` for
+        ``x_out``, a texcoord for a two-component output, or a connected input with a colour-like
+        name and the output's own width. Any other input means something else (a radius, a mask), and
+        passing it on can swamp the whole material.
+        """
         self.unsupported[op.op_type] += 1
-        for name in ("a", "input", "diffuse", "value", "texturein", "color", "normal"):
-            if name in op.edges:
-                return self.inp(op, name)
-        if op.edges:
-            return self.inp(op, next(iter(op.edges)))
-        return Val((0.0, 0.0, 0.0), 1.0)
+        if output.endswith("_out") and f"{output[:-4]}_in" in op.edges:
+            return self.inp(op, f"{output[:-4]}_in")
+        if op.defn is not None:
+            width = op.defn.outputs.get(output, (output, 4))[1]
+            for name, idef in op.defn.inputs.items():
+                if width == 2 and idef.count == 2 and idef.default_type.lower().startswith("texcoord"):
+                    return self.inp(op, name)
+            for name in _PASS_THROUGH_INPUTS:
+                idef = op.defn.inputs.get(name)
+                if idef is not None and name in op.edges and idef.count == width:
+                    return self.inp(op, name)
+        return Val(ZERO, 1.0)
 
     # -- textures --------------------------------------------------------------------------------
 
@@ -565,7 +626,10 @@ class GraphTranslator:
             node.extension = "REPEAT"
             self._set(node.inputs["Vector"], uv_sock)
             self._img_nodes[key] = node
-        return Val(node.outputs["Color"], node.outputs["Alpha"])
+        # A texture without alpha reads 1 there. As a constant it folds, so a material whose alpha
+        # comes from such a texture is recognised as solid (``build_output``).
+        solid = img.get("sto_has_alpha") is False or img.get("sto_has_alpha") == 0
+        return Val(node.outputs["Color"], 1.0 if solid else node.outputs["Alpha"])
 
     def range_expand(self, v: Val) -> Val:
         return Val(lambda: self.vec("MULTIPLY_ADD", v.xyz(), (2.0, 2.0, 2.0), (-1.0, -1.0, -1.0)), v.w)
@@ -636,17 +700,25 @@ class GraphTranslator:
 
         lit, unlit, rw, radd, env = self.colour_outputs()
 
-        # Alpha: blended, cut out at AlphaRef (step), or opaque (OPAQUE when Alpha is a constant).
+        # Alpha (``getAlphaAndClip`` in ``output_inc.hlsl``): cut out at AlphaRef (step), or written
+        # as it is and blended. An unflagged material whose alpha is 1 everywhere is solid.
         alpha = None
         if self.connected(op, "Alpha"):
             a = self.comp(self.inp(op, "Alpha"), 3)
-            ref = self.comp(self.inp(op, "AlphaRef", 1), 0)
-            if g.alpha_blended:
-                alpha = self.flt("MINIMUM", self.flt("MAXIMUM", a, 0.0), 1.0)
-            elif g.alpha_cutout:
+            if g.alpha_cutout:
+                ref = self.comp(self.inp(op, "AlphaRef", 1), 0)
                 alpha = self.flt("GREATER_THAN", a, self.flt("SUBTRACT", ref, 1e-4))
-            if _is_const(alpha) and float(alpha) >= 1.0:
-                alpha = None
+                if _is_const(alpha) and float(alpha) >= 1.0:
+                    alpha = None
+            else:
+                alpha = self.flt("MINIMUM", self.flt("MAXIMUM", a, 0.0), 1.0)
+                if _is_const(alpha) and float(alpha) >= 1.0 and not g.alpha_blended:
+                    alpha = None
+                else:
+                    c0a = self.color0().w()
+                    alpha = self.flt("MULTIPLY", alpha, c0a if _is_const(c0a) else self.flt("ABSOLUTE", c0a))
+                    if _is_const(alpha) and float(alpha) >= 1.0:
+                        alpha = None
 
         if g.additive or g.unlit:
             # Unlit / additive: the colour is emitted as-is (additive adds onto what is behind).
@@ -677,7 +749,7 @@ class GraphTranslator:
             # Soft alpha (window pods and other decals included) is blended: dithered turns the glow
             # gradients into per-pixel noise in EEVEE. Blended surfaces are drawn after, and depth-tested
             # against, the opaque hull they sit on, so they need no sorting against it.
-            self._set_render_method(blended=g.alpha_blended)
+            self._set_render_method(blended=not g.alpha_cutout)
 
         # Normal (tangent space, -1..1)
         if self.connected(op, "Normal"):
@@ -1255,16 +1327,69 @@ def _dualcolor(t, op, out):
     return Val(res.xyz, 1.0 if op.op_type.endswith("ignorealpha") else diffuse.w)
 
 
+def _hue_shifted(t: GraphTranslator, xyz, model: str, hue: float, sat: float, lum: float):
+    """``xyz`` with its hue, saturation and luminance (``HSL``) or value (``HSV``) moved.
+
+    ``tintHSLtoHSV`` (``utils_inc.hlsl``) counts hue in sixths of a turn and adds ``hue * pi`` to it.
+    """
+    if hue == sat == lum == 0.0:
+        return xyz
+    if model == "HSV" or lum <= 0.0:
+        lo, hi = min(1.0, max(0.0, lum)), min(1.0, max(0.0, 1.0 + lum))
+    else:
+        lo, hi = 0.0, 1.0
+    turn = hue * math.pi / 6.0
+    if _is_const(xyz):
+        rgb = tuple(min(1.0, max(0.0, c)) for c in xyz)
+        if model == "HSV":
+            h, s, v = colorsys.rgb_to_hsv(*rgb)
+            res = colorsys.hsv_to_rgb((h + turn) % 1.0, min(1.0, max(0.0, s + sat)), lo + (hi - lo) * v)
+        else:
+            h, v, s = colorsys.rgb_to_hls(*rgb)
+            res = colorsys.hls_to_rgb((h + turn) % 1.0, lo + (hi - lo) * v, min(1.0, max(0.0, s + sat)))
+    else:
+        sep = t._new("ShaderNodeSeparateColor", f"{model} shift")
+        sep.mode = model
+        t._link(xyz, sep.inputs[0])
+        com = t._new("ShaderNodeCombineColor", f"{model} shift")
+        com.mode = model
+        t._set(com.inputs[0], t.flt("FRACT", t.flt("ADD", sep.outputs[0], turn)) if turn else sep.outputs[0])
+        t._set(com.inputs[1], t.flt("ADD", sep.outputs[1], sat, clamp=True) if sat else sep.outputs[1])
+        t._set(com.inputs[2], t.flt("MULTIPLY_ADD", sep.outputs[2], hi - lo, lo) if (lo, hi) != (0.0, 1.0) else sep.outputs[2])
+        res = com.outputs[0]
+    if model == "HSL" and lum > 0.0:  # raising the luminance blends towards white
+        res = t.vec("MULTIPLY_ADD", t.vec("SUBTRACT", (1.0, 1.0, 1.0), res), (lum,) * 3, res)
+    return res
+
+
 @_op("colortint4hsl_replace", "colortint4hsl", "colortint4hsv")
 def _colortint_hsl(t, op, out):
-    # The HSL adjustment of colour 0 is not translated (Hue/Saturation/Luminance0 = identity).
+    """Tint by a colour map, after moving the texture's hue, saturation and luminance.
+
+    ``..._Replace`` moves it once (Hue0 / Saturation0 / Luminance0) and blends colours 1-3 over the
+    result by their alpha; the others move it separately for each colour and multiply.
+    """
     diffuse, mask, tcm = t.inp(op, "Diffuse"), t.inp(op, "TintMask"), t.inp(op, "TintColorMap")
-    base = t.v_bin("MULTIPLY", diffuse, t.inp(op, "Color0"))
+    model = "HSV" if op.op_type.endswith("hsv") else "HSL"
+    third = "Value" if model == "HSV" else "Luminance"
+
+    def shifted(i: int) -> Val:
+        amount = [t.comp(t.inp(op, f"{n}{i}", 1), 0) for n in ("Hue", "Saturation", third)]
+        if not all(_is_const(c) for c in amount):  # driven amounts: the texture as it is
+            t.unsupported[op.op_type] += 1
+            amount = [0.0, 0.0, 0.0]
+        return Val(lambda: _hue_shifted(t, diffuse.xyz(), model, *(float(c) for c in amount)), 0.0)
+
+    base = t.v_bin("MULTIPLY", shifted(0), t.inp(op, "Color0"))
     w0, r, g, b = _tint_weights(t, tcm)
     acc = t.v_bin("MULTIPLY", t.v_scalar(w0), base)
-    for wgt, cname in ((r, "Color1"), (g, "Color2"), (b, "Color3")):
-        c = t.inp(op, cname)
-        acc = t.v_madd(t.v_scalar(wgt), t.v_lerp(base, c, t.v_scalar(c.w())), acc)
+    for i, wgt in enumerate((r, g, b), 1):
+        c = t.inp(op, f"Color{i}")
+        if op.op_type.endswith("_replace"):
+            term = t.v_lerp(base, c, t.v_scalar(c.w()))
+        else:
+            term = t.v_bin("MULTIPLY", shifted(i), c)
+        acc = t.v_madd(t.v_scalar(wgt), term, acc)
     res = t.v_lerp(diffuse, acc, mask)
     return Val(res.xyz, diffuse.w)
 
@@ -1328,6 +1453,178 @@ def _sphericalcoordsvs(t, op, out):
     t._link(geo.outputs["Normal"], vt.inputs["Vector"])
     tc = t.vec("MULTIPLY_ADD", vt.outputs["Vector"], (0.5, -0.5, 0.0), (0.5, -0.5, 0.0))
     return Val(tc, 0.0)
+
+
+@_op("smoothstep")
+def _smoothstep(t, op, out):
+    lo, hi, v = t.inp(op, "Min"), t.inp(op, "Max"), t.inp(op, "Value")
+
+    def ch(i):
+        width = t.flt("SUBTRACT", t.comp(hi, i), t.comp(lo, i))
+        x = t.flt("DIVIDE", t.flt("SUBTRACT", t.comp(v, i), t.comp(lo, i)), width, clamp=True)
+        return t.flt("MULTIPLY", t.flt("MULTIPLY", x, x), t.flt("SUBTRACT", 3.0, t.flt("MULTIPLY", x, 2.0)))
+
+    return Val(lambda: t.combine(ch(0), ch(1), ch(2)), lambda: ch(3))
+
+
+@_op("specularexprange")
+def _specularexprange(t, op, out):
+    r = t.inp(op, "SpecExpRange")
+    return t.v_scalar(t.flt("MULTIPLY_ADD", t.comp(t.inp(op, "SpecExpIn"), 0), t.comp(r, 1), t.comp(r, 0)))
+
+
+@_op("uniqueoffset")
+def _uniqueoffset(t, op, out):
+    return t.inp(op, "TexCoord")
+
+
+@_op("jiggle")
+def _jiggle(t, op, out):
+    """``TexCoords + (sin(Theta.x * 2 pi), cos(Theta.y * 2 pi)) * JiggleScale``."""
+    tc, th, sc = t.inp(op, "TexCoords"), t.inp(op, "Theta"), t.inp(op, "JiggleScale", 2)
+    dx = t.flt("MULTIPLY", t.flt("SINE", t.flt("MULTIPLY", t.comp(th, 0), 2.0 * math.pi)), t.comp(sc, 0))
+    dy = t.flt("MULTIPLY", t.flt("COSINE", t.flt("MULTIPLY", t.comp(th, 1), 2.0 * math.pi)), t.comp(sc, 1))
+    if dx == 0.0 and dy == 0.0:
+        return tc
+    return Val(lambda: t.vec("ADD", tc.xyz(), t.combine(dx, dy, 0.0)), 0.0)
+
+
+@_op("cartesiantopolar")
+def _cartesiantopolar(t, op, out):
+    """``(length, angle / 2 pi)`` of the coordinates. The gradients only pick a mip level."""
+    if out != "result":
+        return Val.splat(0.0)
+    c = t.inp(op, "Coords", 2)
+    x, y = t.comp(c, 0), t.comp(c, 1)
+    r = t.flt("SQRT", t.flt("MULTIPLY_ADD", x, x, t.flt("MULTIPLY", y, y)))
+    if _is_const(x) and _is_const(y):
+        angle = math.atan2(float(y), float(x)) / (2.0 * math.pi)
+    else:
+        node = t._new("ShaderNodeMath")
+        node.operation = "ARCTAN2"
+        t._set(node.inputs[0], y)
+        t._set(node.inputs[1], x)
+        angle = t.flt("DIVIDE", node.outputs[0], 2.0 * math.pi)
+    return Val(lambda: t.combine(r, angle, 0.0), 0.0)
+
+
+@_op("texcellscrollcoord")
+def _texcellscrollcoord(t, op, out):
+    """The UVs of the current frame of an H x V cell sheet."""
+    tc = t.inp(op, "TexCoord")
+    hf = op.value("HorizFrames", 1)[0] or 1.0
+    vf = op.value("VertFrames", 1)[0] or 1.0
+    scroll = t.flt("FRACT", t.flt("MULTIPLY", t.comp(t.inp(op, "Time"), 0), t.comp(t.inp(op, "ScrollRate"), 0)))
+    cell = t.flt("ADD", scroll, t.comp(t.inp(op, "ScrollOffset", 1), 0))
+    start = t.flt("DIVIDE", t.flt("FLOOR", t.flt("MULTIPLY", cell, hf * vf)), hf)
+    u = t.flt("MULTIPLY_ADD", t.comp(tc, 0), 1.0 / hf, start)
+    v = t.flt("DIVIDE", t.flt("ADD", t.flt("FLOOR", start), t.comp(tc, 1)), vf)
+    return Val(lambda: t.combine(u, v, 0.0), 0.0)
+
+
+def _world_normal(t: GraphTranslator, op: GraphOp):
+    """World-space surface normal (Blender axes), bent by the op's Normal input when connected."""
+    if t.connected(op, "Normal"):
+        n_ts = t.inp(op, "Normal", 3).xyz()
+        if NORMAL_FLIP_GREEN:
+            n_ts = t.vec("MULTIPLY", n_ts, (1.0, -1.0, 1.0))
+        col = t.vec("MULTIPLY_ADD", n_ts, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+        if not _is_const(col):
+            nm = t._new("ShaderNodeNormalMap", op.name)
+            nm.space = "TANGENT"
+            nm.uv_map = UV_LAYER_NAMES[0]
+            t._link(col, nm.inputs["Color"])
+            return nm.outputs["Normal"]
+    return t._new("ShaderNodeNewGeometry").outputs["Normal"]
+
+
+@_op("worldspacenormal")
+def _worldspacenormal(t, op, out):
+    """The world normal in game axes (Y up): Blender ``(x, y, z)`` is game ``(x, z, -y)``."""
+    n = Val(_world_normal(t, op), 0.0)
+    return Val(lambda: t.combine(t.comp(n, 0), t.comp(n, 2), t.flt("MULTIPLY", t.comp(n, 1), -1.0)), 0.0)
+
+
+@_op("viewspacenormal")
+def _viewspacenormal(t, op, out):
+    """The normal in view space. The game's +Z points at the viewer, Blender's shader one away."""
+    vt = t._new("ShaderNodeVectorTransform", op.name)
+    vt.vector_type = "NORMAL"
+    vt.convert_from = "WORLD"
+    vt.convert_to = "CAMERA"
+    t._link(_world_normal(t, op), vt.inputs["Vector"])
+    return Val(lambda: t.vec("MULTIPLY", vt.outputs["Vector"], (1.0, 1.0, -1.0)), 0.0)
+
+
+@_op("atmosphericscatter_space")
+def _atmosphericscatter_space(t, op, out):
+    """Sunlight scattered in a planet's atmosphere, added to UnlitColor. Only UnlitColor is kept:
+    the scattering needs the game's sun and a 3D lookup texture."""
+    t.unsupported[op.op_type] += 1
+    return t.inp(op, "UnlitColor", 3) if t.connected(op, "UnlitColor") else Val(ZERO, 0.0)
+
+
+@_op("waterrefract")
+def _waterrefract(t, op, out):
+    t.unsupported[op.op_type] += 1  # the refraction offset is not reproduced
+    return t.inp(op, "A", 2)
+
+
+@_op("parallaxocclusionmapping")
+def _parallaxocclusionmapping(t, op, out):
+    t.unsupported[op.op_type] += 1  # no depth: the surface UVs
+    return t.inp(op, "TexCoords", 2) if out == "parallaxtexcoords" else Val.splat(0.0)
+
+
+@_op("deferreddecal", "deferreddecal_unlit")
+def _deferreddecal(t, op, out):
+    """A decal projected onto the scene. Here it stays on its own mesh, with the mesh's UVs."""
+    t.unsupported[op.op_type] += 1
+    if out == "texcoord":
+        return t.uv(0)
+    return t.inp(op, "ColorInput") if out == "color" else Val.splat(0.0)
+
+
+@_op("terrainmaterial_preview")
+def _terrainmaterial_preview(t, op, out):
+    """One terrain material as an ordinary mesh material (maps build their terrain separately)."""
+    if out == "colorout":
+        sc = t.inp(op, "Scale", 2)
+        uv = t.uv(0)
+        return t.sample(op, Val(lambda: t.vec("MULTIPLY", uv.xyz(), t.combine(t.comp(sc, 0), t.comp(sc, 1), 1.0)), 0.0))
+    if out == "specvalueout":
+        return t.inp(op, "SpecularValue", 1)
+    if out == "specexponentout":
+        return t.inp(op, "SpecularExponent", 1)
+    t.unsupported[op.op_type] += 1
+    return Val((0.0, 0.0, 1.0), 1.0)
+
+
+@_op("forcehdroutput")
+def _forcehdroutput(t, op, out):
+    return t.inp(op, "ColorNormal")
+
+
+@_op("functioninput", "functionoutput")
+def _function_port(t, op, out):
+    """The ports of a shader function, shown on their own."""
+    return t.inp(op, "Preview" if op.op_type == "functioninput" else "Output")
+
+
+@_op("functioncall")
+def _functioncall(t, op, out):
+    """A shader function whose graph is not looked up: ``x_in`` passes on to ``x_out``, and a blink
+    pulse (Frequency / Ratio / Phase / Fade) is fully on."""
+    if "frequency" in op.values and "ratio" in op.values:
+        t.unsupported[op.op_type] += 1
+        return Val.splat(1.0)
+    return None
+
+
+@_op("outlinetexture", "outlineedgedetect")
+def _outline(t, op, out):
+    t.unsupported[op.op_type] += 1  # the selection outline drawn by the client: never there
+    return Val.splat(0.0)
 
 
 # Screen-space / depth / camera ops have no Blender equivalent: neutral values. Depth fades take

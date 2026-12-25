@@ -15,6 +15,33 @@ PIGGS_DIR = autodetect_piggs_dir()
 
 
 @pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_two_sided_triangles_get_their_own_vertices():
+    from STO_Blender.core.mset import MsetLod, _split_back_faces
+
+    tris = np.array([[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 2, 3]], dtype=np.int32)  # front, back, copy, other
+    lod = MsetLod(0, 4, 4, tris, np.arange(12, dtype=np.float32).reshape(4, 3), uv0=np.zeros((4, 2), np.float32))
+    _split_back_faces(lod)
+    assert lod.vert_count == len(lod.verts) == len(lod.uv0) == 7
+    assert lod.tris.tolist() == [[0, 1, 2], [4, 5, 6], [1, 2, 0], [1, 2, 3]]
+    assert np.array_equal(lod.verts[4:], lod.verts[[2, 1, 0]])
+
+
+def test_truncated_file_and_dependencies():
+    from STO_Blender.core.mset import parse_mset_bytes
+
+    if PIGGS_DIR is None:
+        pytest.skip("STO Live piggs directory not present")
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        data = vfs.read_bytes("Bin/Geobin/Cl/S/K/K/Geo_Ship_Klg_Kd1a_Hull_Type3.Mset")
+    finally:
+        vfs.close()
+    whole = parse_mset_bytes(data)
+    assert whole.truncated_lods == 0 and "Character_Library/Lod_Scales.Txt" in whole.dependencies
+    assert all(d.startswith("Character_Library/") for d in whole.dependencies)
+    assert parse_mset_bytes(data[: len(data) // 2]).truncated_lods > 0
+
+
 def test_mset_diverse_models_and_stress():
     vfs = StoVfs(PIGGS_DIR)
     try:

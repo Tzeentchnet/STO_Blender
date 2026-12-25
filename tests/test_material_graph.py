@@ -110,7 +110,8 @@ def test_material_graph_alpha_modes():
     g = MaterialGraph(material="m", template="t", ops={}, output="")
     assert g.alpha_cutout and not g.alpha_blended
     g.graph_flags = GRAPH_NO_ALPHA_CUTOUT
-    assert not g.alpha_cutout and not g.alpha_blended  # opaque
+    # Neither cut out nor marked blended: soft when the template connects Alpha, else opaque
+    assert not g.alpha_cutout and not g.alpha_blended
     g.gfx_flags = GFX_DECAL  # e.g. ship window pods: soft alpha despite NoAlphaCutout
     assert g.alpha_blended and g.decal
     g.gfx_flags = GFX_TRANSPARENT
@@ -161,6 +162,52 @@ def test_retail_texcoord_ops():
     ins = {"TexCoord": 2, "Normal": 4, "Depth": 1}
     v, unsupported = _const_out("textureprojection", {"TexCoord": (0.25, 0.5), "Depth": (0,)}, ins)
     assert v[:2] == pytest.approx((0.25, 0.5)) and not unsupported
+
+
+def test_unknown_ops_pass_on_only_like_for_like_inputs():
+    # The first input of AtmosphericScatter_Space is the atmosphere radius: it must not become a colour.
+    ins = {"Radius": 1, "SomeTexture": 4}
+    v, unsupported = _const_out("no_such_op", {"Radius": (100,)}, ins)
+    assert v[:3] == pytest.approx((0.0,) * 3) and unsupported
+
+
+def test_material_overrides_reach_ops_and_default_textures():
+    from types import SimpleNamespace
+
+    from STO_Blender.core.material_db import GraphEdge, MaterialOverrides, OpDef, OpInputDef, set_op_constant
+    from STO_Blender.core.materials import StoMaterialResolver
+
+    ov = MaterialOverrides(textures=(("old", "New"),), values=(("lumi_multiply", (2.0,)),))
+    assert MaterialOverrides.from_json(ov.to_json()) == ov and ov and not MaterialOverrides()
+    op = GraphOp(name="Lumi_Multiply", op_type="multiply", values={"b": (3.0,) * 4})
+    assert set_op_constant(op, (2.0,)) and op.values["b"] == (2.0,) * 4
+    rot = GraphOp(name="r", op_type="texrotate", values={"scale": (1.0, 1.0), "rotation": (0.0,)})
+    assert set_op_constant(rot, (0.25,)) and rot.values == {"scale": (1.0, 1.0), "rotation": (0.25,)}
+    assert set_op_constant(rot, (2.0, 3.0, 0.5)) and rot.values == {"scale": (2.0, 3.0), "rotation": (0.5,)}
+
+    # The order in which maps list a swapped material's textures: reflection first, unused ops left out,
+    # and a slot for the depth texture of a depth fade.
+    tex = OpDef(name="texture", inputs={"texture": OpInputDef("Texture", kind="Texture")})
+    fade = OpDef(name="depthfadeweight", inputs={"screendepth": OpInputDef("ScreenDepth", kind="Texture")})
+    out = OpDef(name="output", inputs={"reflectiontexture": OpInputDef("R", kind="Texture", default_strings=("Sky",))})
+    edges = {k: GraphEdge(k, "") for k in ("fade", "a")}
+    ops = {
+        "out": GraphOp(name="out", op_type="output", edges=edges, defn=out),
+        "fade": GraphOp(name="fade", op_type="depthfadeweight", defn=fade),
+        "a": GraphOp(name="a", op_type="texture", textures={"texture": "A"}, defn=tex),
+        "unused": GraphOp(name="unused", op_type="texture", textures={"texture": "B"}, defn=tex),
+    }
+    g = MaterialGraph(material="m", template="t", ops=ops, output="out", reflection=1)
+    assert g.shader_textures() == ["Sky", "White", "A"]
+    db = SimpleNamespace(material_graph=lambda _name, **_kw: g)
+    baked = StoMaterialResolver.baked_overrides(db, "m", ["Sky.wtex", "White.htex", "Label_03.wtex"])
+    assert baked == MaterialOverrides(textures=(("a", "Label_03"),))
+    assert StoMaterialResolver.baked_overrides(db, "m", ["Sky.wtex", "White.wtex", "a.htex"]) is None
+    assert StoMaterialResolver.baked_overrides(db, "m", ["Sky.wtex"]) is None  # another shader: do not guess
+    # Only overrides that name something in the material reach it.
+    ask = MaterialOverrides(textures=(("sky", "Night"), ("other", "X")), values=(("FADE", (1.0,)), ("none", (1.0,))))
+    kept = StoMaterialResolver.relevant_overrides(db, "m", ask)
+    assert kept == MaterialOverrides(textures=(("sky", "Night"),), values=(("FADE", (1.0,)),))
 
 
 def test_depthfadelog_is_background_colour():

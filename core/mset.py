@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .cryptic_bin import read_pstr
+
 # PackData block slot indices inside ModelData
 BLK_TRIS = 0
 BLK_VERTS = 1
@@ -65,7 +67,8 @@ class MsetFile:
     version: int
     crc: int
     models: List[MsetModel] = field(default_factory=list)
-    dependencies: List[str] = field(default_factory=list)
+    dependencies: List[str] = field(default_factory=list)  # source files (Files1), e.g. "….Geo2"
+    truncated_lods: int = 0  # LODs left out because their data lies past the end of the file
 
 
 def cryptic_to_blender_vec3(arr: np.ndarray) -> np.ndarray:
@@ -262,7 +265,7 @@ def _parse_lod(data: memoryview, lod_idx: int, lod_off: int, lod_sz: int, conver
             uv1 = uv1.copy()
             uv1[:, 1] = 1.0 - uv1[:, 1]
 
-    return MsetLod(
+    lod = MsetLod(
         lod_index=lod_idx,
         vert_count=vert_count,
         tri_count=tri_count,
@@ -277,6 +280,39 @@ def _parse_lod(data: memoryview, lod_idx: int, lod_off: int, lod_sz: int, conver
         subobjects=subobjects,
         materials=materials,
     )
+    if convert_coords:
+        _split_back_faces(lod)
+    return lod
+
+
+def _split_back_faces(lod: MsetLod) -> None:
+    """Give a triangle that is the back side of another one (same corners, opposite winding) its own vertices.
+
+    A Blender mesh cannot hold two faces with the same corners: ``Mesh.validate`` drops the second one.
+    """
+    n = lod.vert_count
+    t = lod.tris.astype(np.int64)
+    if n == 0 or len(t) == 0:
+        return
+    a, b, c = t[:, 0], t[:, 1], t[:, 2]
+    s = np.sort(t, axis=1)
+    corners = (s[:, 0] * n + s[:, 1]) * n + s[:, 2]
+    unique, first, group = np.unique(corners, return_index=True, return_inverse=True)
+    if len(unique) == len(corners):
+        return
+    winding = (a > b) ^ (b > c) ^ (a > c)
+    _, faces = np.unique(corners * 2 + winding, return_index=True)  # one of each corner set and side
+    back = faces[first[group][faces] != faces]
+    if not len(back):
+        return
+    src = lod.tris[back].ravel()
+    lod.tris = lod.tris.copy()
+    lod.tris[back] = np.arange(n, n + len(src), dtype=lod.tris.dtype).reshape(-1, 3)
+    lod.vert_count = n + len(src)
+    for name in ("verts", "norms", "uv0", "uv1", "colors", "weights", "mat_indices"):
+        arr = getattr(lod, name)
+        if arr is not None and len(arr) == n:
+            setattr(lod, name, np.concatenate([arr, arr[src]]))
 
 
 def parse_mset_bytes(data: bytes, *, convert_coords: bool = True, max_lod: Optional[int] = None) -> MsetFile:
@@ -289,6 +325,7 @@ def parse_mset_bytes(data: bytes, *, convert_coords: bool = True, max_lod: Optio
     version, crc, model_count = struct.unpack_from(">IIH", mv, 4)
 
     models: List[MsetModel] = []
+    truncated = 0
     pos = 14
     for _ in range(model_count):
         if pos + 2 > header_size:
@@ -313,7 +350,10 @@ def parse_mset_bytes(data: bytes, *, convert_coords: bool = True, max_lod: Optio
         for li, (lod_off, lod_sz) in enumerate(lod_specs):
             if max_lod is not None and li > max_lod:
                 break
-            if lod_off == 0 or lod_sz == 0 or lod_off + lod_sz > len(data):
+            if lod_off == 0 or lod_sz == 0:
+                continue
+            if lod_off + lod_sz > len(data):
+                truncated += 1
                 continue
             lod = _parse_lod(mv, li, lod_off, lod_sz, convert_coords=convert_coords)
             model.lods.append(lod)
@@ -327,16 +367,13 @@ def parse_mset_bytes(data: bytes, *, convert_coords: bool = True, max_lod: Optio
         _sec_sz, fcnt = struct.unpack_from("<II", mv, fpos)
         fpos += 8
         for _ in range(min(fcnt, 64)):
-            if fpos + 2 > len(data):
+            dep, end = read_pstr(data, fpos)
+            if end == fpos:
                 break
-            (slen,) = struct.unpack_from("<H", mv, fpos)
-            fpos += 2
-            if fpos + slen > len(data):
-                break
-            deps.append(bytes(mv[fpos : fpos + slen]).decode("utf-8", errors="ignore"))
-            fpos += slen + 4  # 4-byte timestamp/hash
+            deps.append(dep)
+            fpos = end + 4  # u32 timestamp (0 if the file does not exist)
 
-    return MsetFile(version=version, crc=crc, models=models, dependencies=deps)
+    return MsetFile(version=version, crc=crc, models=models, dependencies=deps, truncated_lods=truncated)
 
 
 def read_mset_model_names(data: bytes) -> List[str]:

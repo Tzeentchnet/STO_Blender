@@ -271,6 +271,43 @@ class MaterialGraph:
         """
         return not (self.graph_flags & GRAPH_HANDLES_COLOR_TINT) and not (self.gfx_flags & GFX_NO_TINT)
 
+    def shader_textures(self) -> List[str]:
+        """The textures the compiled shader binds, in the order a map lists a swapped material's textures.
+
+        First the reflection texture (if the material reflects), then the texture inputs of every op the
+        output uses, in template order. ``ScreenDepth`` inputs hold a slot too, named ``White``. This
+        matches all 288 swapped draws with textures on the 177 installed maps.
+        """
+        used: set = set()
+        todo = [self.output]
+        while todo:
+            key = todo.pop()
+            if key in self.ops and key not in used:
+                used.add(key)
+                todo.extend(e.source for e in self.ops[key].edges.values())
+        out: List[str] = []
+        output = self.output_op
+        if output is not None and self.reflection != REFLECTION_NONE:
+            out.append(output.texture("reflectiontexture"))
+        for key, op in self.ops.items():
+            if key not in used or key == self.output:
+                continue
+            for name in op.defn.inputs if op.defn is not None else op.textures:
+                if name in op.textures:
+                    out.append(op.textures[name])
+                elif name == "screendepth":
+                    out.append("White")
+        return out
+
+    def default_texture_names(self) -> List[str]:
+        """Textures of inputs the material leaves unset (the op's own default)."""
+        out: List[str] = []
+        for op in self.ops.values():
+            for key, idef in (op.defn.inputs if op.defn is not None else {}).items():
+                if key not in op.textures and idef.default_strings and idef.kind.lower().startswith("texture"):
+                    out.append(idef.default_strings[0])
+        return out
+
     def texture_names(self) -> List[str]:
         out: List[str] = []
         for op in self.ops.values():
@@ -278,6 +315,85 @@ class MaterialGraph:
                 if tex and tex not in out:
                     out.append(tex)
         return out
+
+
+@dataclass(frozen=True, slots=True)
+class MovablePlacement:
+    """Where a costume puts a movable texture (a scar or tattoo): the UV centre, scale and turns."""
+
+    texture: str  # lower name of the texture it replaces in the material
+    offset: Tuple[float, float]
+    scale: Tuple[float, float]
+    rotation: float
+
+
+@dataclass(frozen=True, slots=True)
+class MaterialOverrides:
+    """What one costume part, prefab or map placement changes in a material it uses.
+
+    ``textures``: ``(old texture, new texture)`` pairs, applied to the material's own textures.
+    ``values``: ``(op name, up to four floats)``, in the material's own units.
+    """
+
+    textures: Tuple[Tuple[str, str], ...] = ()
+    values: Tuple[Tuple[str, Tuple[float, ...]], ...] = ()
+    movable: Optional[MovablePlacement] = None
+
+    def __bool__(self) -> bool:
+        return bool(self.textures or self.values or self.movable)
+
+    def to_json(self) -> list:
+        """A JSON-ready form, stored with a ship's skins (:meth:`from_json` reads it back)."""
+        mv = self.movable
+        return [
+            [list(t) for t in self.textures],
+            [[name, list(vals)] for name, vals in self.values],
+            [mv.texture, list(mv.offset), list(mv.scale), mv.rotation] if mv is not None else None,
+        ]
+
+    @classmethod
+    def from_json(cls, row: Sequence) -> "MaterialOverrides":
+        textures, values, mv = row
+        return cls(
+            tuple((str(a), str(b)) for a, b in textures),
+            tuple((str(n), tuple(float(x) for x in v)) for n, v in values),
+            MovablePlacement(str(mv[0]), tuple(mv[1]), tuple(mv[2]), float(mv[3])) if mv else None,
+        )
+
+
+# The costume textures a costume material (CMAT) puts on where the costume names none.
+_CMAT_TEXTURES = ("DefaultPattern", "DefaultDetail", "DefaultSpecular", "DefaultDiffuse", "DefaultMovable")
+
+# The input that carries an op's own constant, by preference (``GraphOp`` input names, lower case).
+_CONSTANT_INPUTS = ("color", "vector", "b", "a", "value", "tightness", "lightbleed", "scale", "scrollrate", "depth")
+
+
+def set_op_constant(op: GraphOp, values: Sequence[float], stored: Sequence[str] = ()) -> bool:
+    """Give ``op`` the named constant ``values``. ``stored``: the inputs the material itself fills in.
+
+    A named constant is the op's name plus up to four floats; a single float counts for all four.
+    ``TexRotate`` takes a rotation (one float) or scale X, scale Y and rotation; any other op takes them
+    in the input that holds its constant.
+    """
+    vals = tuple(float(v) for v in values)
+    if not vals:
+        return False
+    if op.op_type == "texrotate":
+        if len(vals) >= 2:
+            op.values["scale"] = vals[:2]
+        if len(vals) != 2:
+            op.values["rotation"] = vals[2:3] or vals
+        return True
+    if len(vals) == 1:
+        vals *= 4
+    names = [n for n in _CONSTANT_INPUTS if n in stored] or [
+        n for n in _CONSTANT_INPUTS if n in op.values or (op.defn is not None and n in op.defn.inputs)
+    ]
+    for name in names:
+        if name not in op.edges and name not in op.textures:
+            op.values[name] = vals
+            return True
+    return False
 
 
 def _fvalues(vals: Optional[Sequence[Optional[float]]]) -> Tuple[float, ...]:
@@ -442,12 +558,31 @@ class MaterialDatabase:
         self._cmat_cache[key] = out
         return out
 
-    def resolve_graph(self, name: str, ctex_names: Sequence[str] = ()) -> Optional[MaterialGraph]:
+    def differs_as_costume(self, name: str) -> bool:
+        """True if a costume material called ``name`` draws something else than the Materials.Bin record does."""
+        cmat = self.costume_material(name)
+        if not cmat or not self.has_material(cmat.get("Material", "")) or not self.has_material(name):
+            return False
+        return cmat["Material"].lower() != name.strip().lower() or any(cmat.get(key) for key in _CMAT_TEXTURES)
+
+    def resolve_graph(
+        self,
+        name: str,
+        ctex_names: Sequence[str] = (),
+        overrides: Optional[MaterialOverrides] = None,
+        *,
+        as_costume: bool = True,
+    ) -> Optional[MaterialGraph]:
         """Graph for a costume material (CMAT) or Materials.Bin material name.
 
         A CMAT names its Materials.Bin material in ``Material`` and its default costume textures in
         ``DefaultPattern`` / ``DefaultDetail`` / ``DefaultSpecular`` / ``DefaultDiffuse`` /
         ``DefaultMovable``. ``ctex_names`` (the costume's own choices) are applied before those.
+        ``overrides`` go on top: its texture pairs replace whatever the CTEX list put there.
+
+        Only costumes name costume materials. Prop costumes, prefabs and maps name Materials.Bin
+        records, and their texture swaps name that record's textures: ``as_costume=False`` leaves a
+        costume material of the same name out.
         """
         if not name:
             return None
@@ -455,13 +590,11 @@ class MaterialDatabase:
         mat_name = name
         # A costume material wins over a Materials.Bin record of the same name: the game draws the
         # CMAT's ``Material`` (e.g. CMAT Ship_Fed_Gc_Type1a -> material Ship_Fed_Gc_Type1a_Nx).
-        cmat = self.costume_material(name)
+        cmat = self.costume_material(name) if as_costume else None
         if cmat and cmat.get("Material") and self.has_material(cmat["Material"]):
             mat_name = cmat["Material"]
-            for key in ("DefaultPattern", "DefaultDetail", "DefaultSpecular", "DefaultDiffuse", "DefaultMovable"):
-                if cmat.get(key):
-                    ctexs.append(cmat[key])
-        graph = self.graph(mat_name, self.texture_swaps(ctexs) if ctexs else None)
+            ctexs.extend(cmat[key] for key in _CMAT_TEXTURES if cmat.get(key))
+        graph = self.graph(mat_name, self.texture_swaps(ctexs) if ctexs else None, overrides)
         if graph is not None and mat_name != name:
             graph.material = name
         return graph
@@ -484,7 +617,39 @@ class MaterialDatabase:
 
     # -- graph resolution ----------------------------------------------------------------------
 
-    def graph(self, material_name: str, texture_swaps: Optional[Mapping[str, str]] = None) -> Optional[MaterialGraph]:
+    @staticmethod
+    def _apply_overrides(
+        ops: Dict[str, GraphOp], overrides: MaterialOverrides, stored: Mapping[str, Sequence[str]]
+    ) -> None:
+        if overrides.movable is not None:
+            mv = overrides.movable
+            for name, op in list(ops.items()):
+                if mv.texture not in (t.lower() for t in op.textures.values()):
+                    continue
+                for suffix, vals in (("translate", mv.offset), ("rotatescale", (*mv.scale, mv.rotation))):
+                    target = ops.get(f"{name}_roving{suffix}")
+                    if target is not None:
+                        set_op_constant(target, vals, stored.get(f"{name}_roving{suffix}", ()))
+        swaps = {old.lower(): new for old, new in overrides.textures if old and new}
+        if swaps:
+            for op in ops.values():
+                for key, idef in (op.defn.inputs if op.defn is not None else {}).items():
+                    if key not in op.textures and idef.default_strings and idef.kind.lower().startswith("texture"):
+                        if idef.default_strings[0].lower() in swaps:
+                            op.textures[key] = idef.default_strings[0]
+                for key, tex in op.textures.items():
+                    op.textures[key] = swaps.get(tex.lower(), tex)
+        for name, vals in overrides.values:
+            op = ops.get(name.lower())
+            if op is not None:
+                set_op_constant(op, vals, stored.get(name.lower(), ()))
+
+    def graph(
+        self,
+        material_name: str,
+        texture_swaps: Optional[Mapping[str, str]] = None,
+        overrides: Optional[MaterialOverrides] = None,
+    ) -> Optional[MaterialGraph]:
         """Resolve a material into its template graph with every op's values and textures."""
         rec = self.material_record(material_name)
         if not rec or not rec.get("Template"):
@@ -545,6 +710,9 @@ class MaterialDatabase:
                         new = swaps.get(idef.default_strings[0].lower())
                         if new:
                             gop.textures[key] = new
+
+        if overrides:
+            self._apply_overrides(ops, overrides, {name: list(slot) for name, slot in mat_vals.items()})
 
         return MaterialGraph(
             material=rec.get("N") or material_name,

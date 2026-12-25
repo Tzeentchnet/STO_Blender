@@ -11,8 +11,10 @@ from .atrk import count_importable_animations_for_skeletons
 from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages, read_pstr
 from .hogg import StoVfs
 from .index_cache import restore_catalog_state, save_catalog_state
+from .material_db import MaterialOverrides
 from .materials import CostumeGeoRecord, StoMaterialResolver
 from .player_costume import CostumeRecord, decode_costume
+from .skeletons import load_costume_skeleton_map
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
 
@@ -27,35 +29,25 @@ class CharacterPartSpec:
     ctex_names: Tuple[str, ...] = ()
     colors: Optional[Tuple[Tuple[int, int, int, int], ...]] = None
     skin_color: Optional[Tuple[int, int, int, int]] = None
-
-
-_PSS_C3_MAP = {5: 4, 3: 3, 1: 2}
+    overrides: Optional[MaterialOverrides] = None  # the costume's changes to the material's constants
 
 
 def _read_pss_u8(val: int, pos: int, nb: int) -> Tuple[Optional[int], int]:
-    if pos + 4 > nb or ((val >> pos) & 1):
+    """A present U8 (its default flag is 0): fields of 1, 2, 4 and 8 bits, added up until one is not all ones."""
+    if pos + 2 > nb or ((val >> pos) & 1):
         return None, pos
     pos += 1
-    c3 = (val >> pos) & 7
-    pos += 3
-    if c3 == 7:
-        if pos + 4 > nb:
+    u = 0
+    for width in (1, 2, 4, 8):
+        if pos + width > nb:
             return None, pos
-        c4 = (val >> pos) & 15
-        pos += 4
-        if c4 < 15:
-            u = 4 + c4
-        else:
-            if pos + 8 > nb:
-                return None, pos
-            c8 = (val >> pos) & 255
-            pos += 8
-            if c8 == 255:
-                return None, pos
-            u = 19 + c8
-    else:
-        u = _PSS_C3_MAP.get(c3, c3)
-    return (u if u <= 255 else None), pos
+        full = (1 << width) - 1
+        v = (val >> pos) & full
+        pos += width
+        u += v
+        if v < full:
+            return (u if u <= 255 else None), pos
+    return None, pos
 
 
 def _read_pss_rgba(val: int, pos: int, nb: int) -> Tuple[Optional[Tuple[int, int, int, int]], int]:
@@ -200,68 +192,49 @@ def _build_skel_stem_index(vfs: StoVfs) -> Dict[str, str]:
     return skel_by_stem
 
 
-def load_skel_info_map(vfs: StoVfs) -> Dict[str, str]:
-    """Parse `Bin/Skelinfos.Bin` and map lowercase skelinfo names to canonical VFS `.skel` paths."""
-    if not vfs.exists("Bin/Skelinfos.Bin"):
-        return {}
-    skel_by_rel: Dict[str, str] = {}
-    for sk in vfs.skel_paths:
-        low = sk.replace("\\", "/").lower()
-        if "animation_library/skeletons/" in low:
-            rel = low.split("animation_library/skeletons/", 1)[1]
-            if rel.endswith(".skel"):
-                rel = rel[:-5]
-            skel_by_rel[rel] = sk
-
-    out: Dict[str, str] = {}
-    blob = vfs.read_bytes("Bin/Skelinfos.Bin")
-    for rec in iter_inline_records(blob):
-        name, _ = read_pstr(rec, 0)
-        if not name:
-            continue
-        strs = [s.decode("ascii", errors="ignore") for s in _STR_SCAN_RE.findall(rec)]
-        for st in strs[1:8]:
-            k = st.replace("\\", "/").strip().lower()
-            if k.endswith(".skel"):
-                k = k[:-5]
-            if k in skel_by_rel:
-                out.setdefault(name.strip().lower(), skel_by_rel[k])
-                break
-    return out
+def mset_for_cgeo(cgeo: CostumeGeoRecord, mset_by_stem: Dict[str, str]) -> Optional[str]:
+    """The model file of a costume geometry."""
+    for cand in (cgeo.mset_name, cgeo.name, cgeo.model_name):
+        path = mset_by_stem.get(cand.strip().lower())
+        if path:
+            return path
+    return None
 
 
-def load_costume_skeleton_map(vfs: StoVfs) -> Dict[str, str]:
-    """Map each lowercase costume skeleton name to its canonical VFS `.skel` path via Skelinfos/Costumeskeleton."""
-    out = load_skel_info_map(vfs)
-    if not vfs.exists("Bin/Costumeskeleton.Bin"):
-        return out
-    skel_by_stem = _build_skel_stem_index(vfs)
-    blob = vfs.read_bytes("Bin/Costumeskeleton.Bin")
-    for rec in iter_inline_records(blob):
-        name, _ = read_pstr(rec, 0)
-        if not name:
+def costume_parts(
+    record: CostumeRecord, resolver: StoMaterialResolver, mset_by_stem: Dict[str, str]
+) -> List[CharacterPartSpec]:
+    """The parts of a decoded costume: each with its CGEO, CMAT, CTEX choices and colours."""
+    parts: List[CharacterPartSpec] = []
+    seen_cgeo: set[str] = set()
+    for cp in record.parts:
+        cg = resolver.get_cgeo(cp.geometry) if cp.geometry else None
+        if cg is None:
             continue
-        low_name = name.strip().lower()
-        if low_name in out:
+        low_cg = cg.name.lower()
+        if low_cg in seen_cgeo:
             continue
-        strs = [s.decode("ascii", errors="ignore") for s in _STR_SCAN_RE.findall(rec)]
-        matched: Optional[str] = None
-        for s in strs[1:10]:
-            low = s.strip().lower()
-            if not low:
-                continue
-            cands = [low, f"skel_{low}"]
-            if low.endswith("_skeleton"):
-                cands.append(low[:-9])
-            for cand in cands:
-                if cand in skel_by_stem:
-                    matched = skel_by_stem[cand]
-                    break
-            if matched is not None:
-                break
-        if matched is not None:
-            out.setdefault(low_name, matched)
-    return out
+        seen_cgeo.add(low_cg)
+        mset_path = mset_for_cgeo(cg, mset_by_stem)
+        if not mset_path:
+            continue
+        mat_name = cp.material if cp.material and resolver.has_material_def(cp.material) else ""
+        if not mat_name and cg.materials:
+            mat_name = cg.materials[0]
+        parts.append(
+            CharacterPartSpec(
+                cgeo_name=cg.name,
+                bone=cg.bone or cp.bone,
+                mset_path=mset_path,
+                model_name=cg.model_name,
+                material_name=mat_name,
+                ctex_names=cp.ctex_names,
+                colors=cp.colors,
+                skin_color=record.skin_color,
+                overrides=cp.overrides or None,
+            )
+        )
+    return parts
 
 
 def resolve_skeleton_by_name(
@@ -410,18 +383,12 @@ class StoCharacterCatalog:
 
         def _extract_skel_and_has_mset(costume_id: str) -> Tuple[str, Optional[str], bool]:
             strings = self._player_costumes.get_strings(costume_id)
-            cskel = ""
-            if len(strings) > 3:
-                cand = strings[3].strip()
-                low_c = cand.lower()
-                if low_c in self._costume_skel_map or low_c in self._skel_by_stem:
-                    cskel = cand
-            if not cskel:
-                for st in strings[2:8]:
-                    low_c = st.strip().lower()
-                    if low_c in self._costume_skel_map or low_c in self._skel_by_stem:
-                        cskel = st.strip()
-                        break
+            # The fourth string is the skeleton, unless an earlier one repeats (a costume named like its
+            # skeleton is stored once): then the record itself is decoded, which is exact but slower.
+            cskel = strings[3].strip() if len(strings) > 3 else ""
+            if cskel.lower() not in self._costume_skel_map:
+                record = decode_costume(self._player_costumes, costume_id)
+                cskel = record.skeleton.strip() if record is not None else ""
             has_mset = False
             for st in strings:
                 cg = self.resolver.get_cgeo(st)
@@ -521,46 +488,11 @@ class StoCharacterCatalog:
                     e.anim_count = anim_counts.get(e.skel_path.replace("\\", "/").lower(), 0)
 
     def _resolve_mset_for_cgeo(self, cgeo: CostumeGeoRecord) -> Optional[str]:
-        for cand in (cgeo.mset_name, cgeo.name, cgeo.model_name):
-            low = cand.strip().lower()
-            if low and low in self._mset_by_stem:
-                return self._mset_by_stem[low]
-        return None
+        return mset_for_cgeo(cgeo, self._mset_by_stem)
 
-    def _parts_from_record(self, record: CostumeRecord) -> List[CharacterPartSpec]:
-        """Character parts of a decoded costume: each with its CGEO, CMAT, CTEX choices and colours."""
-        parts: List[CharacterPartSpec] = []
-        seen_cgeo: set[str] = set()
-        for cp in record.parts:
-            cg = self.resolver.get_cgeo(cp.geometry) if cp.geometry else None
-            if cg is None:
-                continue
-            low_cg = cg.name.lower()
-            if low_cg in seen_cgeo:
-                continue
-            seen_cgeo.add(low_cg)
-            mset_path = self._resolve_mset_for_cgeo(cg)
-            if not mset_path:
-                continue
-            mat_name = cp.material if cp.material and self.resolver.has_material_def(cp.material) else ""
-            if not mat_name and cg.materials:
-                mat_name = cg.materials[0]
-            parts.append(
-                CharacterPartSpec(
-                    cgeo_name=cg.name,
-                    bone=cg.bone or cp.bone,
-                    mset_path=mset_path,
-                    model_name=cg.model_name,
-                    material_name=mat_name,
-                    ctex_names=cp.ctex_names,
-                    colors=cp.colors,
-                    skin_color=record.skin_color,
-                )
-            )
-        return parts
-
-    def _skel_path_for(self, entry: CharacterEntry) -> Optional[str]:
-        skel_path = entry.skel_path or (
+    def _skel_path_for(self, entry: CharacterEntry, record: Optional[CostumeRecord] = None) -> Optional[str]:
+        exact = self._costume_skel_map.get(record.skeleton.strip().lower()) if record is not None else None
+        skel_path = exact or entry.skel_path or (
             resolve_skeleton_by_name(self.vfs, entry.costume_skeleton, self._costume_skel_map, self._skel_by_stem)
             if entry.costume_skeleton
             else None
@@ -578,11 +510,13 @@ class StoCharacterCatalog:
 
         # The costume decoded with the client's ParseTable gives every part's CMAT, CTEX choices and
         # colours exactly. The string scan below is the fallback for records that do not decode.
-        record = decode_costume(self._player_costumes, entry.costume_id)
+        record = decode_costume(
+            self._player_costumes, entry.costume_id, self.resolver.material_db.costume_texture
+        )
         if record is not None and record.parts:
-            parts = self._parts_from_record(record)
+            parts = costume_parts(record, self.resolver, self._mset_by_stem)
             if parts:
-                return parts, self._skel_path_for(entry)
+                return parts, self._skel_path_for(entry, record)
 
         strings = self._player_costumes.get_strings(entry.costume_id)
         if not strings:

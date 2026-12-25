@@ -42,6 +42,10 @@ BIT_WIDTHS: Dict[Tuple[str, str], int] = {
 }
 
 
+_U16 = struct.Struct("<H")
+_U32 = struct.Struct("<I")
+
+
 class StructDecodeError(ValueError):
     """Raised when a struct does not match its schema."""
 
@@ -265,9 +269,10 @@ class BinaryReader:
     """Read structs written field-by-field in table order (no packing, no omitted fields).
 
     Embedded structs are ``u32 size`` + body; optional pointers add a ``u32 present`` before that;
-    earrays are ``u32 count`` + elements; U8 is 1 byte, INT16 2 bytes, other scalars 4 bytes
-    (INT64 8), MATPYR 3 floats, strings and references are pstr. A CURRENTFILE field (``FN``) is
-    a u32 index into the file's ``Files1`` list.
+    earrays are ``u32 count`` + elements; U8 and BOOLFLAG are 1 byte, INT16 2 bytes, other scalars
+    4 bytes (INT64 8), MATPYR 3 floats, strings and references are pstr. A CURRENTFILE field
+    (``FN``) is a u32 index into the file's ``Files1`` list. A struct field without a layout in the
+    schema is skipped by its size and reads as ``{}`` (present) or None.
     """
 
     def __init__(self, schema: Schema, data: bytes) -> None:
@@ -339,11 +344,11 @@ class BinaryReader:
         fname, typ, _param, sub = c
         tok = typ & 0xFF
         b = self.b
-        if tok == TOK_U8:
+        if tok in (TOK_U8, TOK_BOOLFLAG):
             return b[o], o + 1
         if tok == TOK_INT16:
             return struct.unpack_from("<h", b, o)[0], o + 2
-        if tok in (TOK_INT, TOK_LINENUM, TOK_BIT, TOK_BOOL, TOK_BOOLFLAG, TOK_TIMESTAMP):
+        if tok in (TOK_INT, TOK_LINENUM, TOK_BIT, TOK_BOOL, TOK_TIMESTAMP):
             return struct.unpack_from("<i", b, o)[0], o + 4
         if tok == TOK_INT64:
             return struct.unpack_from("<q", b, o)[0], o + 8
@@ -356,8 +361,180 @@ class BinaryReader:
         if tok in _STRING_TYPES or tok == TOK_REFERENCE:
             return _read_pstr(b, o)
         if tok in (TOK_STRUCT, TOK_POLYSTRUCT):
+            if not sub:
+                end = o + 4 + struct.unpack_from("<I", b, o)[0]
+                if end > len(b):
+                    raise StructDecodeError(f"{owner}.{fname}: size runs past end of data")
+                return {}, end
             return self.read_sized(sub, o)
         raise StructDecodeError(f"{owner}.{fname}: unsupported binary type {tok}")
+
+
+# Fixed sizes of the plain-binary scalar tokens, with their ``struct`` codes
+_FIXED_SCALARS = {
+    TOK_U8: "B",
+    TOK_BOOLFLAG: "B",
+    TOK_INT16: "h",
+    TOK_INT: "i",
+    TOK_LINENUM: "i",
+    TOK_BIT: "i",
+    TOK_BOOL: "i",
+    TOK_TIMESTAMP: "i",
+    TOK_CURRENTFILE: "I",
+    TOK_INT64: "q",
+    TOK_F32: "f",
+    TOK_QUATPYR: "f",
+}
+
+
+class FieldReader:
+    """Read a few fields of a plain-binary struct and step over the rest (same rules as ``BinaryReader``).
+
+    Made for wide records that are read by the hundred thousand: an Objlib ``GroupDef`` has 95
+    fields, most of them absent sub-structs. The layout is compiled once into steps; a run of
+    unwanted strings, earrays and optional structs is skipped with one comparison when all of
+    them are empty (each is then four zero bytes).
+
+    ``fields`` maps a wanted field to None (a scalar, vector, string or string list) or to the
+    ``FieldReader`` of its sub-struct. ``read`` returns a dict of the wanted fields; unwanted fields
+    after the last wanted one are not looked at.
+    """
+
+    _FIXED, _RUN, _STRING, _STRUCT, _LIST = range(5)
+
+    def __init__(self, schema: Schema, struct_name: str, fields: Mapping[str, Optional["FieldReader"]]) -> None:
+        self.name = struct_name
+        try:
+            cols = schema[struct_name][1]
+        except KeyError:
+            raise StructDecodeError(f"struct {struct_name!r} not in schema") from None
+        missing = set(fields) - {c[0] for c in cols}
+        if missing:
+            raise StructDecodeError(f"{struct_name} has no field {sorted(missing)}")
+        steps: List[Tuple[int, Any, Any]] = []
+        left = set(fields)
+        for fname, typ, param, _sub in cols[1:]:
+            tok = typ & 0xFF
+            if tok == TOK_END or not left:
+                break
+            if tok in (TOK_IGNORE, TOK_START) or (typ & F_NO_BINARY):
+                continue
+            wanted = fname in left
+            left.discard(fname)
+            is_list = bool(typ & F_EARRAY)
+            if not is_list and (tok in _FIXED_SCALARS or tok == TOK_MATPYR):
+                n = 3 if tok == TOK_MATPYR else (param if typ & F_FIXED_ARRAY else 1)
+                code = "f" if tok == TOK_MATPYR else _FIXED_SCALARS[tok]
+                if not (steps and steps[-1][0] == self._FIXED):
+                    steps.append((self._FIXED, [], []))
+                steps[-1][1].append(f"{n}{code}" if wanted else f"{n * struct.calcsize('<' + code)}x")
+                if wanted:
+                    steps[-1][2].append((fname, n))
+                continue
+            kind = "list" if is_list else "struct" if tok in (TOK_STRUCT, TOK_POLYSTRUCT) else "string"
+            optional = bool(typ & F_INDIRECT)
+            elem = tok if tok in _FIXED_SCALARS else (TOK_STRUCT if tok in (TOK_STRUCT, TOK_POLYSTRUCT) else TOK_STRING)
+            if not wanted:
+                if not (steps and steps[-1][0] == self._RUN):
+                    steps.append((self._RUN, [], None))
+                steps[-1][1].append((kind, optional, elem))
+            elif kind == "string":
+                steps.append((self._STRING, fname, None))
+            elif kind == "struct":
+                steps.append((self._STRUCT, fname, (optional, fields[fname])))
+            else:
+                steps.append((self._LIST, fname, (elem, fields[fname])))
+        self._steps = [
+            (k, struct.Struct("<" + "".join(a)), tuple(b)) if k == self._FIXED
+            else (k, tuple(a), b"\x00" * (4 * len(a))) if k == self._RUN
+            else (k, a, b)
+            for k, a, b in steps
+        ]
+
+    def read(self, b: bytes, o: int = 0) -> Dict[str, Any]:
+        """The wanted fields of the struct body at ``o``. Raises ``StructDecodeError`` on bad data."""
+        out: Dict[str, Any] = {}
+        try:
+            for kind, a, x in self._steps:
+                if kind == self._RUN:
+                    if b.startswith(x, o):
+                        o += len(x)
+                        continue
+                    for what, optional, elem in a:
+                        o = self._skip(b, o, what, optional, elem)
+                elif kind == self._FIXED:
+                    vals = a.unpack_from(b, o)
+                    o += a.size
+                    i = 0
+                    for fname, n in x:
+                        out[fname] = vals[i] if n == 1 else vals[i : i + n]
+                        i += n
+                elif kind == self._STRING:
+                    out[a], o = _read_pstr(b, o)
+                elif kind == self._STRUCT:
+                    optional, reader = x
+                    out[a] = None
+                    if optional:
+                        (present,) = _U32.unpack_from(b, o)
+                        o += 4
+                        if not present:
+                            continue
+                    end = o + 4 + _U32.unpack_from(b, o)[0]
+                    if end > len(b):
+                        raise StructDecodeError(f"{self.name}.{a}: size runs past end of data")
+                    out[a] = reader.read(b, o + 4) if reader is not None else {}
+                    o = end
+                else:
+                    elem, reader = x
+                    (n,) = _U32.unpack_from(b, o)
+                    o += 4
+                    if n * 2 > len(b):
+                        raise StructDecodeError(f"{self.name}.{a}: absurd count {n}")
+                    items: List[Any] = []
+                    for _ in range(n):
+                        if elem == TOK_STRING:
+                            v, o = _read_pstr(b, o)
+                        elif elem == TOK_STRUCT:
+                            end = o + 4 + _U32.unpack_from(b, o)[0]
+                            v = reader.read(b, o + 4) if reader is not None else {}
+                            o = end
+                        else:
+                            (v,) = struct.unpack_from("<" + _FIXED_SCALARS[elem], b, o)
+                            o += struct.calcsize("<" + _FIXED_SCALARS[elem])
+                        items.append(v)
+                    out[a] = items
+                if o > len(b):
+                    raise StructDecodeError(f"{self.name}: read past end of data")
+        except struct.error as exc:
+            raise StructDecodeError(f"{self.name}: {exc}") from exc
+        return out
+
+    def _skip(self, b: bytes, o: int, what: str, optional: bool, elem: int) -> int:
+        if what == "string":
+            return o + ((2 + _U16.unpack_from(b, o)[0] + 3) & ~3)
+        if what == "struct":
+            if optional:
+                (present,) = _U32.unpack_from(b, o)
+                o += 4
+                if not present:
+                    return o
+            o += 4 + _U32.unpack_from(b, o)[0]
+        else:
+            (n,) = _U32.unpack_from(b, o)
+            o += 4
+            if elem in _FIXED_SCALARS:
+                o += n * struct.calcsize("<" + _FIXED_SCALARS[elem])
+            else:
+                if n * 2 > len(b):
+                    raise StructDecodeError(f"{self.name}: absurd count {n}")
+                for _ in range(n):
+                    if elem == TOK_STRUCT:
+                        o += 4 + _U32.unpack_from(b, o)[0]
+                    else:
+                        o += (2 + _U16.unpack_from(b, o)[0] + 3) & ~3
+        if o > len(b):
+            raise StructDecodeError(f"{self.name}: read past end of data")
+        return o
 
 
 def read_binary_file_struct(schema: Schema, struct_name: str, blob: bytes) -> Dict[str, Any]:

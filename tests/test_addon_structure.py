@@ -318,7 +318,7 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
     rgba[:, :, 3] = 0.0
     tex = DecodedTexture(name="TestTex", width=8, height=8, rgba=rgba, dds_bytes=b"", format_name="CRN:DXT5")
     img = create_blender_image(tex, colorspace="sRGB", use_alpha=False, pack_into_blend=True)
-    assert img.get("sto_image_version") == 4
+    assert img.get("sto_image_version") == 5
     assert img.packed is True
     assert img.was_wiped is False
     assert img.file_format == "PNG"
@@ -332,7 +332,7 @@ def test_blender_52_mocked_mesh_texture_material_pipeline(monkeypatch):
     rgba_nc[:, :, 3] = 0.25
     tex_nc = DecodedTexture(name="TestTexNC", width=4, height=4, rgba=rgba_nc, dds_bytes=b"", format_name="CRN:DXT5")
     img_nc = create_blender_image(tex_nc, colorspace="Non-Color", use_alpha=False, pack_into_blend=True)
-    assert img_nc.get("sto_image_version") == 4
+    assert img_nc.get("sto_image_version") == 5
     assert img_nc.colorspace_settings.name == "Non-Color"
     assert img_nc.packed is True
     assert img_nc.was_wiped is False

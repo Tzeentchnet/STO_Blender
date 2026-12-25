@@ -2,7 +2,7 @@
 
 The same struct is stored in two places:
 
-* **Objlib.Bin** GroupDef tails, at a fixed offset after the children (see ``parse_objlib_anim``).
+* **Objlib.Bin**, as ``GroupDef.Animation`` (see ``core/props.py``).
 * **Maps**, as ``WorldAnimationEntryParsed.animation_properties``. Models, lights and FX link to
   an entry by ``animation_entry_id``, and the entry's own transform is the pivot frame.
 
@@ -30,19 +30,13 @@ non-looping translation ease from rest to the amount and back with ``(1 - cos) /
 from __future__ import annotations
 
 import math
-import struct
 import zlib
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 Vec3 = Tuple[float, float, float]
-
-# Offset of the animation block from the end of a GroupDef's children, and the serialized size
-# of WorldAnimationProperties (f32 + 7 x f32[3] + 2 x u8).
-OBJLIB_ANIM_TAIL_OFFSET = 164
-ANIM_PROPS_SIZE = 90
 
 _EPS = 1e-6
 # Samples per period for the eased (sine-like) curves. Bezier keys at 1/8 period keep the error
@@ -102,26 +96,6 @@ class AnimLoop:
     # -- construction --------------------------------------------------------------------------
 
     @classmethod
-    def from_values(cls, f: Sequence[float], translation_loop: int, local_space: int) -> "AnimLoop":
-        """From the 22 floats of the struct body (TimeOffset, then the seven vec3s in order)."""
-
-        def v(i: int) -> Vec3:
-            return (float(f[i]), float(f[i + 1]), float(f[i + 2]))
-
-        return cls(
-            time_offset=float(f[0]),
-            sway_angle=v(1),
-            sway_time=v(4),
-            rotation_time=v(7),
-            scale_amount=v(10),
-            scale_time=v(13),
-            translation_amount=v(16),
-            translation_time=v(19),
-            translation_loop=bool(translation_loop),
-            local_space=bool(local_space),
-        )
-
-    @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> Optional["AnimLoop"]:
         """From a decoded ``WorldAnimationProperties`` dict (map ``animation_entries``)."""
         if not d:
@@ -143,27 +117,6 @@ class AnimLoop:
             translation_loop=bool(d.get("TranslationLoop")),
             local_space=bool(d.get("LocalSpace")),
         )
-
-
-def parse_objlib_anim(rec: bytes, tail_start: int) -> Optional[AnimLoop]:
-    """Read the animation block of an Objlib GroupDef record, or ``None``.
-
-    ``tail_start`` is the offset just past the record's children. The block is ``u32 present``,
-    then (if 1) ``u32 size`` = 90 and the struct body. About 3 % of records (mostly generated
-    ``…&`` variants) lay their tail out differently; the present / size check rejects them.
-    """
-    at = tail_start + OBJLIB_ANIM_TAIL_OFFSET
-    if at + 8 + ANIM_PROPS_SIZE > len(rec):
-        return None
-    present, size = struct.unpack_from("<II", rec, at)
-    if present != 1 or size != ANIM_PROPS_SIZE:
-        return None
-    body = at + 8
-    f = struct.unpack_from("<22f", rec, body)
-    if not all(math.isfinite(x) for x in f):
-        return None
-    anim = AnimLoop.from_values(f, rec[body + 88], rec[body + 89])
-    return anim if anim.is_animated else None
 
 
 def phase_seconds(anim: AnimLoop, key: str) -> float:

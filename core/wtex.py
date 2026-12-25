@@ -55,16 +55,24 @@ def wtex_header_dxt5nm(raw: bytes) -> Optional[bool]:
     return ((word4 >> _WTEX_FORMAT_SHIFT) & _WTEX_FORMAT_MASK) == _WTEX_FORMAT_DXT5NM
 
 
-def _reconstruct_normal_z(rgba: np.ndarray) -> np.ndarray:
+def _reconstruct_normal_z(rgba: np.ndarray, dxt5nm: Optional[bool] = None) -> np.ndarray:
     """Reconstruct tangent-space Z for STO DXT5nm / RG normal maps when B is unused.
 
-    Returns ``rgba`` itself (not a copy) when the map already carries a usable Z in Blue.
+    ``dxt5nm`` is the ``.wtex`` mark: True has X in alpha, False is a plain map whose stored vectors are
+    used as they are (unless its blue is empty). Without a mark (None) the channels decide, which a
+    nearly flat map can fool. Returns ``rgba`` itself (not a copy) when the map already carries a
+    usable Z in Blue.
     """
-    # Blue near-constant (0 or 1) means Alpha carries X (DXT5nm) or Red/Green carry XY.
-    if float(rgba[:, :, 2].std()) >= 0.02:
+    blue = rgba[:, :, 2]
+    if dxt5nm is None:
+        # Blue near-constant (0 or 1) means Alpha carries X (DXT5nm) or Red/Green carry XY.
+        if float(blue.std()) >= 0.02:
+            return rgba
+        dxt5nm = float(rgba[:, :, 3].std()) > 0.02
+    elif not dxt5nm and float(blue.mean()) > 0.1:
         return rgba
     out = rgba.copy()
-    if float(rgba[:, :, 3].std()) > 0.02:
+    if dxt5nm:
         # DXT5nm: X in Alpha, Y in Green
         x = out[:, :, 3] * 2.0 - 1.0
     else:
@@ -88,7 +96,7 @@ def set_texture_pixels(tex: DecodedTexture, rgba: np.ndarray) -> bool:
     rgba = np.asarray(rgba, dtype=np.float32)
     changed = False
     if tex.reconstruct_normals and tex.is_normal_map:
-        fixed = _reconstruct_normal_z(rgba)
+        fixed = _reconstruct_normal_z(rgba, tex.dxt5nm)
         changed = fixed is not rgba
         rgba = fixed
     tex.rgba = rgba

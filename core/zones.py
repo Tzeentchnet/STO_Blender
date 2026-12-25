@@ -31,6 +31,9 @@ from .modelheaders import StoModelHeaders
 from .world_anim import AnimLoop
 from .world_schema import WORLD_SCHEMA
 
+# What reading a damaged cell or layer archive raises: the rest of the map is still imported
+_DAMAGED = (StructDecodeError, ValueError, IndexError, zlib.error, struct.error)
+
 ZONE_ROOT = "bin/geobin/maps/"
 SHARED_INFO = "world_cells_shared.info"
 CELLS_INFO = "world_cells.info"
@@ -100,6 +103,9 @@ class ZonePlacement:
     lod_index: int = 0
     # Per-subobject material list as drawn in the zone: [(subobject_idx, [material, ...]), ...]
     subobject_materials: List[Tuple[int, List[str]]] = field(default_factory=list)
+    # {subobject_idx: the textures its first material is drawn with}, only where the map lists them
+    # because they were swapped (see MaterialGraph.shader_textures for the order)
+    subobject_textures: Dict[int, Tuple[str, ...]] = field(default_factory=dict)
     tint: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     flags: Dict[str, int] = field(default_factory=dict)
     parent_uid: int = 0  # uid of the owning interactable (doors, consoles, ...), 0 if none
@@ -438,11 +444,14 @@ class StoZoneCatalog:
                 resolve_cache[key] = hit
             return hit
 
-        def drawable_info(bd: Dict[str, Any]) -> Tuple[str, List[Tuple[int, List[str]]]]:
+        def drawable_info(
+            bd: Dict[str, Any],
+        ) -> Tuple[str, List[Tuple[int, List[str]]], Dict[int, Tuple[str, ...]]]:
             base_data = bd.get("base_data") or {}
             sb = _get(shared_bounds, base_data.get("shared_bounds_idx", 0)) or {}
             name = string_at(sb.get("model_idx", -1))
             sub_mats: List[Tuple[int, List[str]]] = []
+            sub_textures: Dict[int, Tuple[str, ...]] = {}
             dl = _get(draw_lists, bd.get("draw_list_idx", 0)) or {}
             lods = dl.get("drawable_lods") or []
             lod0 = lods[0] if lods else None
@@ -451,12 +460,20 @@ class StoZoneCatalog:
                 md = _get(model_draws, so.get("modeldraw_idx", 0)) or {}
                 if not name:
                     name = string_at(md.get("model_idx", 0))
-                mats = [
-                    string_at((_get(material_draws, m or 0) or {}).get("material_name_idx", 0))
-                    for m in (so.get("materialdraw_idxs") or [])
-                ]
-                sub_mats.append((int(so.get("subobject_idx", 0) or 0), [m for m in mats if m]))
-            return name, sub_mats
+                mats: List[str] = []
+                sub_idx = int(so.get("subobject_idx", 0) or 0)
+                for m in so.get("materialdraw_idxs") or []:
+                    mdraw = _get(material_draws, m or 0) or {}
+                    mat = string_at(mdraw.get("material_name_idx", 0))
+                    if not mat:
+                        continue
+                    if not mats and mdraw.get("has_swaps") and not mdraw.get("fallback_idx"):
+                        textures = tuple(string_at(t or 0) for t in mdraw.get("texture_idxs") or [])
+                        if textures:
+                            sub_textures[sub_idx] = textures
+                    mats.append(mat)
+                sub_mats.append((sub_idx, mats))
+            return name, sub_mats, sub_textures
 
         placements: List[ZonePlacement] = []
         lights: List[ZoneLight] = []
@@ -469,7 +486,7 @@ class StoZoneCatalog:
         wanted = {s.lower() for s in layers} if layers is not None else None
 
         def add_placement(bd: Dict[str, Any], matrix: Mat3x4, layer: str, cell: str, kind: str, lod: int, tint) -> None:
-            name, sub_mats = drawable_info(bd)
+            name, sub_mats, sub_textures = drawable_info(bd)
             if not name:
                 stats["no_model"] = stats.get("no_model", 0) + 1
                 return
@@ -493,6 +510,7 @@ class StoZoneCatalog:
                     kind=kind,
                     lod_index=lod,
                     subobject_materials=sub_mats,
+                    subobject_textures=sub_textures,
                     tint=tuple(float(c if c is not None else 1.0) for c in col),  # type: ignore[arg-type]
                     flags=flags,
                     parent_uid=int((bd.get("base_data") or {}).get("parent_entry_uid") or 0),
@@ -508,15 +526,19 @@ class StoZoneCatalog:
             except FileNotFoundError:
                 warnings.append(f"missing layer archive for {layer!r}")
                 continue
-            arc = HoggArchive.from_bytes(blob, f"world_{layer}_entries.hogg")
+            try:
+                arc = HoggArchive.from_bytes(blob, f"world_{layer}_entries.hogg")
+            except _DAMAGED as exc:
+                warnings.append(f"layer {layer!r} is damaged and was left out: {exc!r}")
+                continue
             try:
                 for key, hentry in arc.entries.items():
                     if not key.startswith("d"):
                         continue  # "w" = welded far-LOD copies, "?datalist" = archive metadata
                     try:
                         cell = read_binary_file_struct(WORLD_SCHEMA, "WorldCellClientDataParsed", arc.read_entry(hentry))
-                    except (StructDecodeError, ValueError, IndexError) as exc:
-                        warnings.append(f"{layer}/{key}: {exc}")
+                    except _DAMAGED as exc:
+                        warnings.append(f"{layer}/{key}: {exc!r}")
                         continue
                     stats["cells"] = stats.get("cells", 0) + 1
                     for k in (
@@ -567,7 +589,7 @@ class StoZoneCatalog:
                                     outer_radius=float(ld.get("outer_radius") or 0.0),
                                     inner_cone_angle=float(ld.get("inner_cone_angle") or 0.0),
                                     outer_cone_angle=float(ld.get("outer_cone_angle") or 0.0),
-                                    intensity=float(l2.get("intensity") or 1.0),
+                                    intensity=float(l2.get("intensity") or 0.0) if l2 else 1.0,
                                     cast_shadows=bool(ld.get("cast_shadows")),
                                     parent_uid=int(lb.get("parent_entry_uid") or 0),
                                     animation_id=int((le.get("base_light_data") or {}).get("animation_entry_id") or 0),

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import re
-import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
-from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages, read_pstr
+from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_messages
+from .cryptic_struct import FieldReader, StructDecodeError
 from .hogg import StoVfs
-from .material_db import MaterialDatabase, MaterialGraph
+from .material_db import MaterialDatabase, MaterialGraph, MaterialOverrides
+from .object_schema import OBJECT_SCHEMA
+
+_LOG = logging.getLogger(__name__)
 
 # Known STO texture channel suffixes (ordered longest-first where needed)
 _DIFFUSE_SUFFIXES = ("_d", "_diff", "_diffuse", "_albedo", "_color")
@@ -300,38 +304,27 @@ class StoMaterialResolver:
                 pass
 
     def _load_costume_geometry(self, blob: bytes) -> None:
+        reader = FieldReader(
+            OBJECT_SCHEMA,
+            "PCGeometryDef",
+            {
+                **dict.fromkeys(("Name", "Scope", "Bone", "Geometry", "Model", "DefaultMaterial", "Material")),
+                "displayNameMsg": FieldReader(OBJECT_SCHEMA, "DisplayMessage", {"Message": None}),
+            },
+        )
         for rec in iter_inline_records(blob):
-            name, q = read_pstr(rec, 0)
+            try:
+                row = reader.read(rec)
+            except (StructDecodeError, ValueError, IndexError) as exc:
+                _LOG.debug("Costumegeometry record does not decode: %s", exc)
+                continue
+            name = row.get("Name") or ""
             if not name:
                 continue
-            scope, q = read_pstr(rec, q)
-            if q + 8 > len(rec):
-                continue
-            (sub_sz,) = struct.unpack_from("<I", rec, q + 4)
-            msg_key = ""
-            if sub_sz >= 4:
-                msg_key, _ = read_pstr(rec, q + 8)
-            q = q + 8 + sub_sz
-            bone, q = read_pstr(rec, q)
-            mset_name, q = read_pstr(rec, q)
-            model_name, q = read_pstr(rec, q)
-
-            mats: List[str] = []
-            if q + 4 <= len(rec):
-                q += 4
-                def_mat, q = read_pstr(rec, q)
-                if def_mat:
-                    mats.append(def_mat)
-                if q + 4 <= len(rec):
-                    (mcnt,) = struct.unpack_from("<I", rec, q)
-                    q += 4
-                    if mcnt < 256:
-                        for _ in range(mcnt):
-                            if q + 2 > len(rec):
-                                break
-                            ms, q = read_pstr(rec, q)
-                            if ms:
-                                mats.append(ms)
+            scope, bone = row.get("Scope") or "", row.get("Bone") or ""
+            mset_name, model_name = row.get("Geometry") or "", row.get("Model") or ""
+            msg_key = (row.get("displayNameMsg") or {}).get("Message") or ""
+            mats = [m for m in (row.get("DefaultMaterial"), *(row.get("Material") or ())) if m]
 
             cgeo = CostumeGeoRecord(
                 name=name,
@@ -358,14 +351,55 @@ class StoMaterialResolver:
             self._material_db = MaterialDatabase(self.vfs, self._materials_bin)
         return self._material_db
 
-    def material_graph(self, name: str, preferred_ctexs: Sequence[str] = ()) -> Optional[MaterialGraph]:
-        """The game's shader graph for a resolved material (Materials.Bin or CMAT name), or None."""
+    def material_graph(
+        self,
+        name: str,
+        preferred_ctexs: Sequence[str] = (),
+        overrides: Optional[MaterialOverrides] = None,
+        *,
+        as_costume: bool = True,
+    ) -> Optional[MaterialGraph]:
+        """The game's shader graph for a resolved material (Materials.Bin or CMAT name), or None.
+
+        ``as_costume=False``: a prop or map asks, so a costume material of that name does not count.
+        """
         if not name or is_placeholder_material(name):
             return None
         try:
-            return self.material_db.resolve_graph(name, preferred_ctexs)
+            return self.material_db.resolve_graph(name, preferred_ctexs, overrides, as_costume=as_costume)
         except Exception:  # noqa: BLE001 - a graph that cannot be resolved falls back to heuristics
             return None
+
+    def relevant_overrides(self, name: str, overrides: Optional[MaterialOverrides]) -> Optional[MaterialOverrides]:
+        """The part of ``overrides`` that names a texture or constant of a prefab's material ``name``, or None."""
+        if not overrides:
+            return None
+        graph = self.material_graph(name, as_costume=False)
+        if graph is None:
+            return None
+        textures = {t.lower() for t in (*graph.texture_names(), *graph.default_texture_names())}
+        kept = MaterialOverrides(
+            tuple(t for t in overrides.textures if t[0].lower() in textures),
+            tuple(v for v in overrides.values if v[0].lower() in graph.ops),
+            overrides.movable,
+        )
+        return kept or None
+
+    def baked_overrides(self, name: str, baked: Sequence[str]) -> Optional[MaterialOverrides]:
+        """The texture swaps of a material drawn on a map with the textures ``baked`` (file names)."""
+        graph = self.material_graph(name, as_costume=False)
+        if graph is None:
+            return None
+        own = graph.shader_textures()
+        if len(own) != len(baked):
+            _LOG.debug("%s: the map lists %d textures, the shader has %d", name, len(baked), len(own))
+            return None
+        swaps = {}
+        for old, new in zip(own, baked):
+            new = re.sub(r"\.(wtex|htex|tga)$", "", new, flags=re.IGNORECASE)
+            if old and new and old.lower() != new.lower():
+                swaps[old.lower()] = new
+        return MaterialOverrides(textures=tuple(sorted(swaps.items()))) if swaps else None
 
     def get_cgeo(self, name: str) -> Optional[CostumeGeoRecord]:
         self.ensure_loaded()
@@ -379,17 +413,6 @@ class StoMaterialResolver:
         self.ensure_loaded()
         low = name.strip().lower()
         return bool(low and self._ctex_bin is not None and self._ctex_bin.has(low))
-
-    def materials_bin_record(self, name: str) -> Optional[Tuple[List[str], Tuple[int, int]]]:
-        """Materials.Bin record ``name`` as (string list, (raw bits, bit count)), or None."""
-        self.ensure_loaded()
-        mb = self._materials_bin
-        if mb is None or not name or not mb.has(name):
-            return None
-        bits = mb.get_record_bits(name)
-        if bits is None:
-            return None
-        return mb.get_strings(name), bits
 
     def resolve_texture_vpath(self, stem_or_name: str, *, prefer_htex: bool = True) -> Optional[str]:
         """Archive path of a texture stem (``None`` for placeholders, system templates and unknown stems)."""

@@ -24,11 +24,13 @@ import json
 import math
 import os
 import re
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from ..core.hogg import StoVfs
+from ..core.material_db import MaterialOverrides
 from ..core.materials import StoMaterialResolver
 from ..core.mset import MsetFile, MsetLod, parse_mset_bytes
 from ..core.zones import (
@@ -213,22 +215,30 @@ class _ZoneCollections:
                     stack.extend(lc.children)
 
 
-def material_swaps_for(lod: MsetLod, subobject_materials: Sequence[Tuple[int, List[str]]]) -> Dict[str, str]:
-    """Map ``{original_material_lower: zone_material}`` from the zone's per-subobject draw list."""
-    swaps: Dict[str, str] = {}
+def zone_materials_for(
+    lod: MsetLod,
+    subobject_materials: Sequence[Tuple[int, List[str]]],
+    subobject_textures: Mapping[int, Tuple[str, ...]] = MappingProxyType({}),
+) -> Dict[str, Tuple[str, Tuple[str, ...]]]:
+    """What the zone draws in place of the model's own materials, from its per-subobject draw list.
+
+    Maps the lowercase name of an original material to ``(material, textures)``; ``textures`` is empty
+    unless the map swapped some. Materials drawn unchanged are left out.
+    """
+    drawn: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
     if not lod.subobjects or not lod.materials:
-        return swaps
+        return drawn
     for sub_idx, mats in subobject_materials:
         if not mats or not (0 <= sub_idx < len(lod.subobjects)):
             continue
         mi = lod.subobjects[sub_idx].material_index
         if not (0 <= mi < len(lod.materials)):
             continue
-        orig = lod.materials[mi]
-        new = mats[0]
-        if new and new.strip().lower() != orig.strip().lower():
-            swaps[orig.strip().lower()] = new
-    return swaps
+        orig = lod.materials[mi].strip().lower()
+        textures = subobject_textures.get(sub_idx, ())
+        if textures or mats[0].strip().lower() != orig:
+            drawn[orig] = (mats[0], textures)
+    return drawn
 
 
 def import_zone(
@@ -337,8 +347,9 @@ def import_zone(
         return True
 
     mset_cache: Dict[str, Optional[MsetFile]] = {}
-    mesh_cache: Dict[Tuple[str, str, int, Tuple[Tuple[str, str], ...]], object] = {}
-    mat_cache: Dict[str, object] = {}
+    mesh_cache: Dict[Tuple[object, ...], object] = {}
+    mat_cache: Dict[Tuple[str, Optional[MaterialOverrides]], object] = {}
+    swap_cache: Dict[Tuple[str, Tuple[str, ...]], Optional[MaterialOverrides]] = {}
     tex_cache: Dict[object, object] = {}
     objs: List[object] = []
     failed: Dict[str, str] = {}
@@ -351,6 +362,14 @@ def import_zone(
                 failed[path] = repr(exc)[:200]
                 mset_cache[path] = None
         return mset_cache[path]
+
+    def texture_swaps(material: str, textures: Tuple[str, ...]) -> Optional[MaterialOverrides]:
+        if not textures:
+            return None
+        key = (material.lower(), textures)
+        if key not in swap_cache:
+            swap_cache[key] = resolver.baked_overrides(material, textures)
+        return swap_cache[key]
 
     def get_mesh(p: ZonePlacement):
         mset = get_mset(p.mset_path)
@@ -365,8 +384,8 @@ def import_zone(
         mod = selected[0]
         eff_lod = min(want_lod, len(mod.lods) - 1)
         lod = mod.lods[eff_lod]
-        swaps = material_swaps_for(lod, p.subobject_materials) if import_materials else {}
-        key = (p.mset_path.lower(), (mod.name or p.model_exact).lower(), eff_lod, tuple(sorted(swaps.items())))
+        drawn = zone_materials_for(lod, p.subobject_materials, p.subobject_textures) if import_materials else {}
+        key = (p.mset_path.lower(), (mod.name or p.model_exact).lower(), eff_lod, tuple(sorted(drawn.items())))
         if key in mesh_cache:
             return mesh_cache[key]
 
@@ -375,8 +394,9 @@ def import_zone(
             model_stem = os.path.basename(p.mset_path).rsplit(".", 1)[0]
             mat_map = {}
             for raw in lod.materials:
-                eff = swaps.get(raw.strip().lower(), raw)
-                mat = mat_cache.get(eff.lower())
+                eff, textures = drawn.get(raw.strip().lower(), (raw, ()))
+                overrides = texture_swaps(eff, textures)
+                mat = mat_cache.get((eff.lower(), overrides))
                 if mat is None:
                     built = resolve_and_build_materials(
                         [eff],
@@ -388,10 +408,12 @@ def import_zone(
                         pack_textures=pack_textures,
                         crunch_exe=crunch_exe,
                         tex_cache=tex_cache,
+                        overrides=overrides,
+                        as_costume=False,
                     )
                     mat = built.get(eff)
                     if mat is not None:
-                        mat_cache[eff.lower()] = mat
+                        mat_cache[(eff.lower(), overrides)] = mat
                 if mat is not None:
                     mat_map[raw] = mat
 

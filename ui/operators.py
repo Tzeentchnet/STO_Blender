@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import struct
 import time
+import zlib
 from typing import Dict
 
 import bpy
@@ -11,7 +13,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from ..blender_io.anim_builder import build_blender_action
+from ..blender_io.anim_builder import build_blender_action, use_game_fps
 from ..blender_io.armature_builder import build_blender_armature
 from ..blender_io.character_assembler import import_character
 from ..blender_io.mesh_builder import create_mesh_object
@@ -51,6 +53,9 @@ from .preferences import (
 )
 
 
+_NO_ARCHIVES = "The STO piggs directory does not exist or holds no .hogg archives"
+
+
 def _apply_material_options(context, resolver, props) -> None:
     """Copy the panel's material options onto the resolver used by the import.
 
@@ -63,6 +68,17 @@ def _apply_material_options(context, resolver, props) -> None:
         eevee = getattr(context.scene, "eevee", None)
         if eevee is not None and hasattr(eevee, "use_raytracing"):
             eevee.use_raytracing = True
+
+
+def _scene_fps(context) -> float:
+    render = context.scene.render
+    return render.fps / (render.fps_base or 1.0)
+
+
+def _fps_note(context, before: float) -> str:
+    """Tells the user when an import changed the scene's frame rate."""
+    now = _scene_fps(context)
+    return "" if abs(now - before) < 1e-3 else f"; scene set to {now:g} fps (was {before:g})"
 
 
 def _find_target_armature(context):
@@ -272,6 +288,7 @@ class STO_OT_autodetect_piggs(Operator):
         want = prefs.preferred_shard.lower() if prefs else "live"
         chosen = next((i for i in installs if i.shard.lower() == want), installs[0])
         if prefs:
+            close_vfs()  # so that changing the folder does not load it a first time
             prefs.piggs_dir = chosen.piggs_dir
         get_vfs(piggs_dir=chosen.piggs_dir, force_reload=True)
         sync_browser_list(context)
@@ -291,7 +308,8 @@ class STO_OT_refresh_index(Operator):
     def execute(self, context):
         vfs = get_vfs(force_reload=True)
         if vfs is None:
-            self.report({"ERROR"}, "Invalid STO piggs directory. Check Add-on Preferences.")
+            sync_browser_list(context)  # empties the list
+            self.report({"ERROR"}, f"{_NO_ARCHIVES}. Check Add-on Preferences.")
             return {"CANCELLED"}
         sync_browser_list(context)
         self.report(
@@ -328,7 +346,7 @@ class STO_OT_verify_archives(Operator):
     def _start(self, context) -> bool:
         vfs = get_vfs()
         if vfs is None:
-            self.report({"ERROR"}, "Invalid STO piggs directory. Check Add-on Preferences.")
+            self.report({"ERROR"}, f"{_NO_ARCHIVES}. Check Add-on Preferences.")
             return False
         self._queue = [
             (arc, entry)
@@ -485,6 +503,7 @@ class STO_OT_import_retail_ship(Operator):
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
+        fps = _scene_fps(context)
         try:
             col, objs = import_retail_ship(
                 vfs,
@@ -512,7 +531,7 @@ class STO_OT_import_retail_ship(Operator):
             return {"CANCELLED"}
 
         _select_imported_ship(context, col, objs)
-        self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'")
+        self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'{_fps_note(context, fps)}")
         return {"FINISHED"}
 
 
@@ -944,6 +963,7 @@ class STO_OT_import_character(Operator):
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
+        fps = _scene_fps(context)
         try:
             col, objs = import_character(
                 vfs,
@@ -970,7 +990,7 @@ class STO_OT_import_character(Operator):
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
 
-        self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'")
+        self.report({"INFO"}, f"Imported {len(objs)} parts into '{col.name}'{_fps_note(context, fps)}")
         return {"FINISHED"}
 
 
@@ -1011,6 +1031,7 @@ class STO_OT_import_prop(Operator):
         crunch_exe = prefs.crunch_exe_path if prefs else ""
 
         tree_stats = ObjlibTreeStats()
+        fps = _scene_fps(context)
         try:
             col, objs = import_prop(
                 vfs,
@@ -1048,7 +1069,8 @@ class STO_OT_import_prop(Operator):
         else:
             n_anim = int(col.get("sto_animated_parts", 0)) if hasattr(col, "get") else 0
             extra = f", {n_anim} animated part(s) looping" if n_anim else ""
-            self.report({"INFO"}, f"Imported {len(objs)} mesh object(s){extra} into '{col.name}'")
+            note = _fps_note(context, fps)
+            self.report({"INFO"}, f"Imported {len(objs)} mesh object(s){extra} into '{col.name}'{note}")
         return {"FINISHED"}
 
 
@@ -1088,6 +1110,7 @@ class STO_OT_import_zone(Operator):
         crunch_exe = prefs.crunch_exe_path if prefs else ""
         layers = None if props.zone_layers == "ALL" else zone.main_layers
 
+        fps = _scene_fps(context)
         wm = context.window_manager
         wm.progress_begin(0, 100)
 
@@ -1146,6 +1169,7 @@ class STO_OT_import_zone(Operator):
         msg += "".join(f", {e}" for e in extras if e) + f") into '{root.name}'"
         if layers is not None and layers != ["default"]:
             msg += f" from layer(s) {', '.join(layers)}"
+        msg += _fps_note(context, fps)
         if loaded.warnings:
             msg += f"; {len(loaded.warnings)} warning(s), see console"
         self.report({"WARNING"} if loaded.warnings else {"INFO"}, msg)
@@ -1234,6 +1258,19 @@ class STO_OT_import_skel_vfs(Operator):
         return {"FINISHED"}
 
 
+def _import_clip(op, context, anim, arm_obj, scale: float) -> set:
+    """Build ``anim`` as the armature's Action and make the scene play it at the right speed and length."""
+    fps = _scene_fps(context)
+    act, _slot = build_blender_action(anim, arm_obj, scale=scale, assign_to_armature=True)
+    scene = context.scene
+    use_game_fps(scene)
+    scene.frame_start = 1
+    scene.frame_end = max(int(scene.frame_end), int(anim.total_frames))
+    note = _fps_note(context, fps)
+    op.report({"INFO"}, f"Imported Action '{act.name}' ({anim.total_frames} frames) onto '{arm_obj.name}'{note}")
+    return {"FINISHED"}
+
+
 class STO_OT_import_atrk_vfs(Operator):
     bl_idname = "sto.import_atrk_vfs"
     bl_label = "Import Animation as Action"
@@ -1270,25 +1307,38 @@ class STO_OT_import_atrk_vfs(Operator):
             return {"CANCELLED"}
 
         scale = float(arm_obj.get("sto_import_scale", context.scene.sto_importer.import_scale))
-        act, _slot = build_blender_action(anim, arm_obj, scale=scale, assign_to_armature=True)
-        try:
-            context.scene.render.fps = 30
-            context.scene.frame_start = 1
-            context.scene.frame_end = max(int(context.scene.frame_end), int(anim.total_frames))
-        except AttributeError:
-            pass
-        self.report({"INFO"}, f"Imported Action '{act.name}' ({anim.total_frames} frames) onto '{arm_obj.name}'")
-        return {"FINISHED"}
+        return _import_clip(self, context, anim, arm_obj, scale)
 
 
-class STO_OT_import_mset_file(Operator, ImportHelper):
+class _FileImport(ImportHelper):
+    """File > Import operator whose options start at the add-on preferences (``_pref_options``)."""
+
+    _pref_options = {"scale": "import_scale"}
+
+    def _use_pref_defaults(self, context) -> None:
+        prefs = get_addon_prefs(context)
+        for option, pref in self._pref_options.items():
+            if prefs is not None and not self.properties.is_property_set(option):
+                setattr(self, option, getattr(prefs, pref))
+
+    def invoke(self, context, event):
+        self._use_pref_defaults(context)
+        return super().invoke(context, event)
+
+
+def _scale_property():
+    # SKIP_SAVE: start at the preference each time, not at the last import's value
+    return FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0, options={"SKIP_SAVE"})
+
+
+class STO_OT_import_mset_file(Operator, _FileImport):
     bl_idname = "import_mesh.sto_mset"
     bl_label = "Star Trek Online (.mset)"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = ".mset"
     filter_glob: StringProperty(default="*.mset", options={"HIDDEN"})
-    scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+    scale: _scale_property()
     lod_index: IntProperty(name="LOD Index", default=0, min=0, max=4)
     import_normals: BoolProperty(name="Import Normals", default=True)
     import_uvs: BoolProperty(name="Import UVs", default=True)
@@ -1296,8 +1346,14 @@ class STO_OT_import_mset_file(Operator, ImportHelper):
     import_weights: BoolProperty(name="Import Bone Weights", default=True)
 
     def execute(self, context):
-        mset = parse_mset_file(self.filepath, convert_coords=True, max_lod=self.lod_index)
-        stem = os.path.basename(self.filepath).rsplit(".", 1)[0]
+        self._use_pref_defaults(context)
+        filename = os.path.basename(self.filepath)
+        try:
+            mset = parse_mset_file(self.filepath, convert_coords=True, max_lod=self.lod_index)
+        except (OSError, ValueError, IndexError, struct.error, zlib.error) as exc:
+            self.report({"ERROR"}, f"Could not read {filename}; it may be damaged ({exc})")
+            return {"CANCELLED"}
+        stem = filename.rsplit(".", 1)[0]
         count = 0
         for mod in mset.models:
             if not mod.lods:
@@ -1313,20 +1369,31 @@ class STO_OT_import_mset_file(Operator, ImportHelper):
                 import_weights=self.import_weights,
             )
             count += 1
-        self.report({"INFO"}, f"Imported {count} model(s) from {os.path.basename(self.filepath)}")
+        if not count:
+            self.report({"ERROR"}, f"No readable model in {filename}; it may be cut short")
+            return {"CANCELLED"}
+        if mset.truncated_lods:
+            self.report(
+                {"WARNING"},
+                f"{filename} is cut short: imported {count} model(s), but {mset.truncated_lods} detail level(s) are missing",
+            )
+        else:
+            self.report({"INFO"}, f"Imported {count} model(s) from {filename}")
         return {"FINISHED"}
 
 
-class STO_OT_import_texture_file(Operator, ImportHelper):
+class STO_OT_import_texture_file(Operator, _FileImport):
     bl_idname = "import_image.sto_wtex"
     bl_label = "Star Trek Online Texture (.wtex/.htex)"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = ".wtex"
     filter_glob: StringProperty(default="*.wtex;*.htex", options={"HIDDEN"})
-    pack_textures: BoolProperty(name="Pack into .blend", default=True)
+    pack_textures: BoolProperty(name="Pack into .blend", default=True, options={"SKIP_SAVE"})
+    _pref_options = {"pack_textures": "pack_textures"}
 
     def execute(self, context):
+        self._use_pref_defaults(context)
         prefs = get_addon_prefs(context)
         crunch_exe = prefs.crunch_exe_path if prefs else ""
         tex = decode_texture_file(self.filepath, crunch_exe=crunch_exe or None, decode_pixels=False)
@@ -1336,16 +1403,17 @@ class STO_OT_import_texture_file(Operator, ImportHelper):
         return {"FINISHED"}
 
 
-class STO_OT_import_skel_file(Operator, ImportHelper):
+class STO_OT_import_skel_file(Operator, _FileImport):
     bl_idname = "import_armature.sto_skel"
     bl_label = "Star Trek Online Skeleton (.skel)"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = ".skel"
     filter_glob: StringProperty(default="*.skel", options={"HIDDEN"})
-    scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+    scale: _scale_property()
 
     def execute(self, context):
+        self._use_pref_defaults(context)
         skel = parse_skel_file(self.filepath)
         arm = build_blender_armature(
             skel,
@@ -1357,16 +1425,17 @@ class STO_OT_import_skel_file(Operator, ImportHelper):
         return {"FINISHED"}
 
 
-class STO_OT_import_atrk_file(Operator, ImportHelper):
+class STO_OT_import_atrk_file(Operator, _FileImport):
     bl_idname = "import_anim.sto_atrk"
     bl_label = "Star Trek Online Animation (.atrk)"
     bl_options = {"REGISTER", "UNDO"}
 
     filename_ext = ".atrk"
     filter_glob: StringProperty(default="*.atrk", options={"HIDDEN"})
-    scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+    scale: _scale_property()
 
     def execute(self, context):
+        self._use_pref_defaults(context)
         arm_obj = _find_target_armature(context)
         if arm_obj is None:
             self.report({"WARNING"}, "Select an Armature object (or rigged mesh) to import an Action onto")
@@ -1377,9 +1446,7 @@ class STO_OT_import_atrk_file(Operator, ImportHelper):
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
         scale = float(arm_obj.get("sto_import_scale", self.scale))
-        act, _slot = build_blender_action(anim, arm_obj, scale=scale, assign_to_armature=True)
-        self.report({"INFO"}, f"Imported Action '{act.name}' ({anim.total_frames} frames) onto '{arm_obj.name}'")
-        return {"FINISHED"}
+        return _import_clip(self, context, anim, arm_obj, scale)
 
 
 def _menu_func_import(self, context) -> None:

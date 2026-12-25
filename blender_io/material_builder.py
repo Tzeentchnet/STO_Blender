@@ -7,7 +7,7 @@ import logging
 from typing import Dict, Optional, Sequence, Tuple
 
 from ..core.hogg import StoVfs
-from ..core.material_db import MaterialGraph
+from ..core.material_db import MaterialGraph, MaterialOverrides
 from ..core.materials import MaterialTextureSet, StoMaterialResolver
 from .shader_graph_builder import NORMAL_FLIP_GREEN, build_graph_material
 from .texture_loader import load_vfs_environment, load_vfs_texture
@@ -15,7 +15,7 @@ from .texture_loader import load_vfs_environment, load_vfs_texture
 _LOG = logging.getLogger(__name__)
 
 
-_STO_MATERIAL_VERSION = 14
+_STO_MATERIAL_VERSION = 15
 
 
 def _srgb_u8_to_linear_rgba(rgba_u8: Tuple[int, int, int, int]) -> Tuple[float, float, float, float]:
@@ -224,13 +224,16 @@ def build_blender_material(
     graph: Optional[MaterialGraph] = None,
     prefer_htex: bool = True,
     refraction: bool = False,
+    overrides: Optional[MaterialOverrides] = None,
+    variant: str = "",
 ):
     """Create a Blender 5.2 material for an STO material.
 
     With ``graph`` (the game's shader template, see ``core/material_db.py``) the node tree follows
     the template's ops and the material's own values. Otherwise a Principled BSDF is wired from the
     resolved texture channels. ``refraction`` (graph only): see-through surfaces that read the
-    screen colour use a Refraction BSDF, dithered, instead of blended transparency.
+    screen colour use a Refraction BSDF, dithered, instead of blended transparency. ``overrides``
+    (already applied to ``graph``) and ``variant`` only tell materials of one base name apart.
     """
     import bpy
 
@@ -240,8 +243,9 @@ def build_blender_material(
         else mat_name
     )
 
-    if tint_colors or skin_color or preferred_ctexs:
-        sig_str = repr((base_name, tuple(preferred_ctexs), tuple(tint_colors or ()), skin_color))
+    if tint_colors or skin_color or preferred_ctexs or overrides or variant:
+        sig = (base_name, tuple(preferred_ctexs), tuple(tint_colors or ()), skin_color)
+        sig_str = repr((*sig, *(x for x in (overrides, variant) if x)))
         digest = hashlib.md5(sig_str.encode("utf-8")).hexdigest()[:6]
         effective_name = f"{base_name[:56]}_{digest}"
     else:
@@ -640,8 +644,14 @@ def resolve_and_build_materials(
     preferred_ctexs: Sequence[str] = (),
     tint_colors: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     skin_color: Optional[Tuple[int, int, int, int]] = None,
+    overrides: Optional[MaterialOverrides] = None,
+    as_costume: bool = True,
 ) -> Dict[str, object]:
-    """Resolve and build all materials referenced by a model LOD."""
+    """Resolve and build all materials referenced by a model LOD.
+
+    ``overrides`` (texture swaps and constants, see ``core/material_db.py``) need the shader graphs.
+    ``as_costume=False`` for props and maps, which never mean a costume material.
+    """
     out: Dict[str, object] = {}
     for mname in material_names:
         if mname in out:
@@ -655,8 +665,12 @@ def resolve_and_build_materials(
             preferred_ctexs=preferred_ctexs,
         )
         graph = None
+        variant = ""
         if getattr(resolver, "use_shader_graphs", False):
-            graph = resolver.material_graph(tset.resolved_name or mname, preferred_ctexs)
+            name = tset.resolved_name or mname
+            graph = resolver.material_graph(name, preferred_ctexs, overrides, as_costume=as_costume)
+            if graph is not None and not as_costume and resolver.material_db.differs_as_costume(name):
+                variant = "world"  # not the material a ship or character of that name gets
         out[mname] = build_blender_material(
             mname,
             tset,
@@ -670,5 +684,7 @@ def resolve_and_build_materials(
             graph=graph,
             prefer_htex=prefer_htex,
             refraction=bool(getattr(resolver, "use_refraction", False)),
+            overrides=overrides if graph is not None else None,
+            variant=variant,
         )
     return out

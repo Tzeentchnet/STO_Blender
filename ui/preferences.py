@@ -48,6 +48,15 @@ def get_cache_dir() -> str:
         return str(default_cache_dir())
 
 
+def has_archives(folder: str) -> bool:
+    """Whether ``folder`` exists and holds at least one ``.hogg``."""
+    try:
+        with os.scandir(folder or "") as it:
+            return any(e.name.lower().endswith(".hogg") for e in it)
+    except OSError:
+        return False
+
+
 def get_vfs(piggs_dir: Optional[str] = None, force_reload: bool = False) -> Optional[StoVfs]:
     global _CACHED_VFS, _CACHED_RESOLVER, _CACHED_CATALOG, _CACHED_MODEL_HEADERS, _CACHED_PIGGS_DIR, _CACHED_PATCH_INFO
 
@@ -55,11 +64,11 @@ def get_vfs(piggs_dir: Optional[str] = None, force_reload: bool = False) -> Opti
         prefs = get_addon_prefs()
         piggs_dir = prefs.piggs_dir if prefs else (autodetect_piggs_dir() or CANDIDATE_PIGGS_DIRS[0])
 
-    if not piggs_dir or not os.path.isdir(piggs_dir):
-        return None
-
     if not force_reload and _CACHED_VFS is not None and _CACHED_PIGGS_DIR == piggs_dir:
         return _CACHED_VFS
+
+    if not has_archives(piggs_dir):
+        return None
 
     close_vfs()
     prefs = get_addon_prefs()
@@ -189,6 +198,23 @@ def draw_required_only_warning(layout) -> None:
     col.label(text="imported) once visited in game.")
 
 
+def _on_piggs_dir_changed(_prefs, context) -> None:
+    """Forget the old folder's archives, and list the new folder's assets if a list was showing."""
+    from .operators import sync_browser_list  # noqa: PLC0415  (operators imports this module)
+
+    was_loaded = _CACHED_VFS is not None
+    close_vfs()
+    for scene in bpy.data.scenes:
+        scene.sto_browser_items.clear()
+    if not was_loaded:
+        return
+    props = context.scene.sto_importer
+    if props.zone_category != "ALL":
+        props.zone_category = "ALL"  # the new folder may lack the old category; this also fills the list
+    else:
+        sync_browser_list(context)
+
+
 def _apply_verify_checksums(prefs) -> None:
     if _CACHED_VFS is not None:
         _CACHED_VFS.verify_checksums = prefs.verify_checksums
@@ -202,6 +228,7 @@ class StoImporterPreferences(AddonPreferences):
         description="Path to Star Trek Online\\Live\\piggs containing .hogg archives",
         subtype="DIR_PATH",
         default=CANDIDATE_PIGGS_DIRS[0],
+        update=_on_piggs_dir_changed,
     )
     prefer_htex: BoolProperty(
         name="Prefer High-Res (.htex)",
@@ -265,6 +292,8 @@ class StoImporterPreferences(AddonPreferences):
         row.operator("sto.autodetect_piggs", text="Auto-Detect", icon="VIEWZOOM")
         box.prop(self, "preferred_shard")
         box.operator("sto.refresh_index", text="Load / Refresh Archive Index", icon="FILE_REFRESH")
+        if not has_archives(self.piggs_dir):
+            box.label(text="This folder has no .hogg archives", icon="ERROR")
 
         if _CACHED_VFS is not None:
             info = box.row()
@@ -294,7 +323,8 @@ class StoImporterPreferences(AddonPreferences):
         row.operator("sto.verify_archives", text="Check All Archives", icon="CHECKMARK")
 
         opts = layout.box()
-        opts.label(text="Import Defaults (Blender 5.2)", icon="PREFERENCES")
+        opts.label(text="Import Defaults", icon="PREFERENCES")
+        opts.label(text="Used by the sidebar until a scene sets its own value, and by File > Import")
         opts.prop(self, "prefer_htex")
         opts.prop(self, "pack_textures")
         opts.prop(self, "import_scale")

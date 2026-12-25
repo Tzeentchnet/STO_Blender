@@ -1,37 +1,47 @@
-"""STO Prop, Prefab, Weapon, and Animated Object catalog and resolver (Objlib.Bin + Dyncostume.Bin + Playercostume.Bin)."""
+"""STO Prop, Prefab, Weapon, and Animated Object catalog and resolver (Objlib.Bin + Dyncostume.Bin + Playercostume.Bin).
+
+Objlib and Dyncostume records are read field by field with the client's ParseTables
+(``core/object_schema.py``), costume props with ``core/player_costume.py``.
+"""
 
 from __future__ import annotations
 
-import os
+import colorsys
+import logging
 import re
-import struct
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+import zlib
+from dataclasses import dataclass, field, replace
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .atrk import count_importable_animations_for_skeletons
-from .characters import _build_skel_stem_index, load_costume_skeleton_map, resolve_skeleton_by_name
-from .cryptic_bin import PackedStructBin, get_parsen_payload_start, iter_inline_records, read_pstr
+from .characters import _build_skel_stem_index, costume_parts, resolve_skeleton_by_name
+from .cryptic_bin import PackedStructBin, get_parsen_payload_start, iter_inline_records
+from .cryptic_struct import FieldReader, StructDecodeError
 from .hogg import StoVfs
 from .index_cache import restore_catalog_state, save_catalog_state
-from .materials import CostumeGeoRecord, StoMaterialResolver
+from .material_db import MaterialOverrides
+from .materials import StoMaterialResolver
 from .modelheaders import StoModelHeaders
-from .world_anim import AnimLoop, parse_objlib_anim
+from .object_schema import OBJECT_SCHEMA
+from .player_costume import CostumePart, decode_costume
+from .skeletons import load_costume_skeleton_map
+from .world_anim import AnimLoop
 
-_STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
+_LOG = logging.getLogger(__name__)
+
+Vec3 = Tuple[float, float, float]
+ModelLookup = Callable[[str], Optional[Tuple[str, str]]]  # model name -> (mset path, exact model name)
 
 # "_coll" marks collision proxies (and typos like "_Collison", "_Colll"), but must not catch
 # real words: Collector (Tzenkethi asteroid collectors, Dyson waste collectors), Collect, Collar,
-# Collapse(d).
-_COLLISION_TOKEN_RE = re.compile(r"_coll(?!ect|ar|aps)")
+# Collapse(d). "No_Coll", "No_Collision" and "Collision_Removal" say the opposite: drawn geometry
+# that nobody collides with.
+_COLLISION_TOKEN_RE = re.compile(r"(?:^|(?<!no)_)coll(?!ect|ar|aps|ision_removal)")
 
-_COLLISION_OR_HELPER_TOKENS = (
-    "_occluder",
-    "diffuse_probe",
-    "light_probe",
-    "specular_probe",
-    "sound_emitter",
-    "invisible",
-)
+_HELPER_TOKENS = ("_occluder", "diffuse_probe", "light_probe", "specular_probe", "sound_emitter", "invisible")
+
+# WorldPhysicalProperties: a group with one of these set does not draw its own model.
+_HIDING_FLAGS = ("EditorVisibleOnly", "OnlyAVolume", "OcclusionOnly", "ShadowMapOnly")
 
 # Editor markers for light kits (Bin/Geobin/Ol/S/L/Lights.Mset, material Light_Objects): the
 # engine draws a light there, not this mesh. Matched on the model name only, as the group
@@ -52,9 +62,9 @@ _LIGHT_MARKER_MODELS = frozenset(
 class ObjlibChildRef:
     child_uid: int
     name: str
-    pos: Tuple[float, float, float]
-    rot_pyr: Tuple[float, float, float]
-    scale: Tuple[float, float, float]
+    pos: Vec3
+    rot_pyr: Vec3
+    scale: Vec3
 
 
 @dataclass(slots=True)
@@ -68,20 +78,41 @@ class ObjlibGroupDef:
     mset_path: str
     material_swaps: Dict[str, str] = field(default_factory=dict)
     anim: Optional[AnimLoop] = None  # looping animation (WorldAnimationProperties), if any
+    model_scale: Vec3 = (1.0, 1.0, 1.0)  # scales the group's own model, not its children
+    texture_swaps: Dict[str, str] = field(default_factory=dict)
+    material_values: Dict[str, Tuple[float, ...]] = field(default_factory=dict)  # named material constants
+    tint_hsv: Optional[Vec3] = None  # hue in degrees; replaces the tint of the groups above
+    tint_offset_hsv: Optional[Vec3] = None  # added to the tint
+    hidden: bool = False  # the game never draws the group's own model (editor, volume or occlusion helper)
+    random_select: bool = False  # shows one of its children
 
 
 @dataclass(slots=True)
 class ObjlibInstanceNode:
+    """One placed group. Swaps, constants and tint are those of the whole chain down to this group."""
+
     name: str
     uid: int
-    pos: Tuple[float, float, float]
-    rot_pyr: Tuple[float, float, float]
-    scale: Tuple[float, float, float]
+    pos: Vec3
+    rot_pyr: Vec3
+    scale: Vec3
     mset_path: str
     model_name: str
     material_swaps: Dict[str, str] = field(default_factory=dict)
     children: List["ObjlibInstanceNode"] = field(default_factory=list)
     anim: Optional[AnimLoop] = None
+    model_scale: Vec3 = (1.0, 1.0, 1.0)
+    texture_swaps: Dict[str, str] = field(default_factory=dict)
+    material_values: Dict[str, Tuple[float, ...]] = field(default_factory=dict)
+    tint: Optional[Vec3] = None  # RGB (can pass 1), None = untinted
+
+    @property
+    def overrides(self) -> Optional[MaterialOverrides]:
+        if not self.texture_swaps and not self.material_values:
+            return None
+        return MaterialOverrides(
+            textures=tuple(sorted(self.texture_swaps.items())), values=tuple(sorted(self.material_values.items()))
+        )
 
 
 # Defaults for Objlib tree expansion. The largest live prefab (a Shuttlebay wall kit)
@@ -131,6 +162,12 @@ class PropPartSpec:
     mset_path: str
     model_name: str
     material_name: str
+    # Costume props: read by blender_io/character_assembler.py
+    ctex_names: Tuple[str, ...] = ()
+    colors: Optional[Tuple[Tuple[int, int, int, int], ...]] = None
+    skin_color: Optional[Tuple[int, int, int, int]] = None
+    overrides: Optional[MaterialOverrides] = None
+    as_costume: bool = True  # material_name may be a costume material (see MaterialDatabase.resolve_graph)
 
 
 @dataclass(slots=True)
@@ -157,111 +194,227 @@ class PropEntry:
 
 
 def is_collision_or_helper_name(name: str, model_name: str = "") -> bool:
-    """Return True if an Objlib GroupDef / model is a collision proxy or lighting/sound helper."""
+    """Return True if an Objlib GroupDef / model is a collision proxy or lighting/sound helper.
+
+    Of about 6,000 models with such names that the game's flags leave visible, 4 are placed on any of the
+    177 installed maps. Volumes, triggers and spawn points are not judged by name: the flags mark them
+    (:class:`ObjlibGroupDef` ``hidden``), and groups like ``Room_Volume`` hold real rooms.
+    """
     if model_name.strip().lower() in _LIGHT_MARKER_MODELS:
         return True
-    low = f"{name} {model_name}".lower()
-    if _COLLISION_TOKEN_RE.search(low) or any(tok in low for tok in _COLLISION_OR_HELPER_TOKENS):
-        return True
     for part in (name.strip().lower(), model_name.strip().lower()):
-        if not part:
-            continue
-        if part.endswith(("_coll", "_col", "_volume", "_trigger", "_spawn")):
+        if _COLLISION_TOKEN_RE.search(part) or part.endswith("_col") or any(tok in part for tok in _HELPER_TOKENS):
             return True
     return False
 
 
-def parse_objlib_material_swaps(tail: bytes, resolver: StoMaterialResolver) -> Dict[str, str]:
-    """Extract `{orig_mat_lower: replacement_mat}` swaps from an `Objlib.Bin` GroupDef tail."""
-    if len(tail) < 24:
-        return {}
-    scan_start = 640 if len(tail) > 680 else 0
-    sub_slice = tail[scan_start:]
-    strs = [s.decode("ascii", errors="ignore") for s in _STR_SCAN_RE.findall(sub_slice)]
-    if len(strs) < 2 or not any(resolver.has_material_def(s) for s in strs):
-        return {}
-
-    swaps: Dict[str, str] = {}
-    n = len(tail)
-    off = scan_start
-    while off + 16 <= n:
-        (sub_sz,) = struct.unpack_from("<I", tail, off)
-        if 12 <= sub_sz <= 512 and off + 4 + sub_sz <= n:
-            sub = tail[off + 4 : off + 4 + sub_sz]
-            s1, p1 = read_pstr(sub, 0)
-            if s1 and p1 + 4 <= len(sub):
-                s2, _p2 = read_pstr(sub, p1)
-                if (
-                    s2
-                    and s1.lower() != s2.lower()
-                    and resolver.has_material_def(s1)
-                    and resolver.has_material_def(s2)
-                ):
-                    swaps[s1.strip().lower()] = s2.strip()
-                    off += 4 + sub_sz
-                    continue
-        off += 4
-    return swaps
+def compose_swaps(inner: Mapping[str, str], outer: Mapping[str, str]) -> Dict[str, str]:
+    """One ``{old lower: new}`` map that applies ``inner``, then ``outer`` to the result."""
+    if not outer:
+        return dict(inner)
+    out = dict(outer)
+    for old, new in inner.items():
+        out[old] = outer.get(new.lower(), new)
+    return out
 
 
-def parse_dyncostume_bin(
-    blob: bytes,
-    mset_by_stem: Dict[str, str],
-) -> List[Tuple[str, str, List[PropPartSpec]]]:
+def hsv_to_tint(hsv: Vec3) -> Vec3:
+    """A ``TintColorHSV`` (hue in degrees, value may pass 1) as linear RGB, as baked into the maps."""
+    h, s, v = hsv
+    return colorsys.hsv_to_rgb((h % 360.0) / 360.0, min(1.0, max(0.0, s)), max(0.0, v))
+
+
+def _fields(struct_name: str, *names: str, **subs: FieldReader) -> FieldReader:
+    return FieldReader(OBJECT_SCHEMA, struct_name, {**dict.fromkeys(names), **subs})
+
+
+def _group_reader() -> FieldReader:
+    return _fields(
+        "GroupDef",
+        "nameuid", "Name", "Scope", "ModelScale", "Model",
+        "HasTint0", "TintColorHSV0", "HasTintOffset0", "TintColorOffsetHSV0",
+        Group=_fields("GroupChild", "nameuid", "Name", "DebugName", "Pos", "Rot", "VScale"),
+        MaterialProperty=_fields("MaterialNamedConstant", "name", "value"),
+        Animation=_fields(
+            "WorldAnimationProperties",
+            "TimeOffset", "SwayAngle", "SwayTime", "RotationTime", "ScaleAmount", "ScaleTime",
+            "TranslationAmount", "TranslationTime", "TranslationLoop", "LocalSpace",
+        ),
+        Physical=_fields("WorldPhysicalProperties", "Visible", "RandomSelect", *_HIDING_FLAGS),
+        TexSwap=_fields("TexSwapLoad", "origswapname", "repswapname", "ismaterial"),
+    )  # fmt: skip
+
+
+def _group_from_record(d: dict, find_model: ModelLookup) -> ObjlibGroupDef:
+    swaps: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})  # texture, material
+    for t in d["TexSwap"] or ():
+        old, new = t["origswapname"].strip().lower(), t["repswapname"].strip()
+        if old and new:
+            swaps[1 if t["ismaterial"] else 0][old] = new
+    mset_path, model_name = (find_model(d["Model"]) if d["Model"] else None) or ("", "")
+    if d["Model"] and not mset_path:
+        _LOG.debug("Objlib group %s: model %s is not in Modelheaders", d["Name"], d["Model"])
+    phys = d["Physical"] or {}
+    anim = AnimLoop.from_dict(d["Animation"])
+    return ObjlibGroupDef(
+        uid=d["nameuid"],
+        name=d["Name"],
+        scope=d["Scope"],
+        tags="",
+        # Refs name the instance in one of two strings and leave the other empty
+        children=[
+            ObjlibChildRef(c["nameuid"], c["DebugName"] or c["Name"], c["Pos"], c["Rot"], c["VScale"])
+            for c in d["Group"] or ()
+        ],
+        model_name=model_name,
+        mset_path=mset_path,
+        material_swaps=swaps[1],
+        anim=anim if anim is not None and anim.is_animated else None,
+        model_scale=d["ModelScale"],
+        texture_swaps=swaps[0],
+        material_values={m["name"].lower(): m["value"] for m in d["MaterialProperty"] or () if m["name"]},
+        tint_hsv=d["TintColorHSV0"] if d["HasTint0"] else None,
+        tint_offset_hsv=d["TintColorOffsetHSV0"] if d["HasTintOffset0"] and any(d["TintColorOffsetHSV0"]) else None,
+        hidden=not phys.get("Visible", 1) or any(phys.get(k) for k in _HIDING_FLAGS),
+        random_select=bool(phys.get("RandomSelect")),
+    )
+
+
+def parse_objlib_bin(blob: bytes, find_model: ModelLookup) -> Dict[int, ObjlibGroupDef]:
+    """Every GroupDef of ``Bin/Objlib.Bin`` by uid."""
+    reader = _group_reader()
+    groups: Dict[int, ObjlibGroupDef] = {}
+    bad = 0
+    for rec in iter_inline_records(blob, get_parsen_payload_start(blob)):
+        try:
+            gd = _group_from_record(reader.read(rec), find_model)
+        except (StructDecodeError, UnicodeDecodeError) as exc:
+            bad += 1
+            _LOG.debug("Objlib record %d: %s", len(groups) + bad, exc)
+            continue
+        groups[gd.uid] = gd
+    if bad:
+        _LOG.warning("Objlib.Bin: %d of %d prefab records do not decode", bad, bad + len(groups))
+    return groups
+
+
+def parse_dyncostume_bin(blob: bytes, find_model: ModelLookup) -> List[Tuple[str, str, List[PropPartSpec]]]:
     """Parse `Bin/Dyncostume.Bin` into `(name, skeleton_name, parts)` tuples."""
+    reader = _fields(
+        "DynCostumeInfo",
+        "Name", "SkelInfo",
+        CostumePart=_fields(
+            "DynCostumePart",
+            "BoneName", "ClickedBoneName", "Geometry", "Model", "Material",
+            TextureSwap=_fields("DynCostumePartTextureSwap", "OldTexture", "NewTexture"),
+            UseColor=_fields("DynCostumePartColorSwap", "Name", "Value", "glow"),
+        ),
+    )  # fmt: skip
     out: List[Tuple[str, str, List[PropPartSpec]]] = []
     for rec in iter_inline_records(blob):
-        name, p0 = read_pstr(rec, 0)
-        if not name or p0 + 6 > len(rec):
+        try:
+            d = reader.read(rec)
+        except (StructDecodeError, UnicodeDecodeError) as exc:
+            _LOG.debug("Dyncostume record: %s", exc)
             continue
-        p0 += 4  # u32 file_idx
-        skel_name, p1 = read_pstr(rec, p0)
-        if p1 + 4 > len(rec):
-            continue
-        (part_cnt,) = struct.unpack_from("<I", rec, p1)
-        q = p1 + 4
-        if part_cnt > 256:
-            continue
-        parts: List[PropPartSpec] = []
-        for _ in range(part_cnt):
-            if q + 4 > len(rec):
-                break
-            (sub_sz,) = struct.unpack_from("<I", rec, q)
-            sub_end = q + 4 + sub_sz
-            if sub_end > len(rec):
-                break
-            sub = rec[q + 4 : sub_end]
-            q = sub_end
-            bone, sq = read_pstr(sub, 0)
-            _attach, sq = read_pstr(sub, sq)
-            geo_spec, sq = read_pstr(sub, sq)
-            _extra, sq = read_pstr(sub, sq)
-            mat_name, _ = read_pstr(sub, sq)
-            if not mat_name and _extra:
-                mat_name = _extra
-            if not geo_spec:
-                continue
-            if "." in geo_spec:
-                stem, mod_name = geo_spec.split(".", 1)
-            else:
-                stem, mod_name = geo_spec, geo_spec
-            mp = mset_by_stem.get(stem.strip().lower())
-            if not mp:
-                continue
-            clean_mat = mat_name.strip()
-            if clean_mat.lower() in ("white", "none", "default"):
-                clean_mat = ""
-            parts.append(
-                PropPartSpec(
-                    bone=bone.strip() or "Base",
-                    mset_path=mp,
-                    model_name=mod_name.strip(),
-                    material_name=clean_mat,
-                )
-            )
-        if parts:
-            out.append((name.strip(), skel_name.strip(), parts))
+        parts = [part for p in d["CostumePart"] or () if (part := _dyncostume_part(p, find_model)) is not None]
+        if d["Name"] and parts:
+            out.append((d["Name"].strip(), d["SkelInfo"].strip(), parts))
     return out
+
+
+def _dyncostume_part(p: dict, find_model: ModelLookup) -> Optional[PropPartSpec]:
+    geometry, model = p["Geometry"].strip(), p["Model"].strip()
+    if not geometry or geometry.lower() == "none":
+        return None
+    hit = find_model(f"{geometry}.{model}" if model else geometry)
+    if hit is None:
+        return None
+    material = p["Material"].strip()
+    colors = [(255, 255, 255, 255)] * 4
+    for c in p["UseColor"] or ():
+        slot = c["Name"][-1:]
+        if c["Name"].lower().startswith("color") and slot in "0123":
+            r, g, b, a = (max(0, v) for v in c["Value"])
+            k = max(1, c["glow"])
+            colors[int(slot)] = (r * k, g * k, b * k, a)
+    swaps = tuple((t["OldTexture"], t["NewTexture"]) for t in p["TextureSwap"] or () if t["OldTexture"] and t["NewTexture"])
+    return PropPartSpec(
+        bone=p["BoneName"].strip() or p["ClickedBoneName"].strip() or "Base",
+        mset_path=hit[0],
+        model_name=hit[1],
+        material_name="" if material.lower() in ("white", "none", "default") else material,
+        colors=tuple(colors) if p["UseColor"] else None,
+        overrides=MaterialOverrides(textures=swaps) if swaps else None,
+    )
+
+
+def mesh_counter(groups: Mapping[int, ObjlibGroupDef], skip_helpers: bool = True) -> Callable[[int], int]:
+    """``count(uid)``: the meshes a group expands to (memoized, cycle-safe).
+
+    A ``RandomSelect`` group counts as its largest alternative.
+    """
+    memo: Dict[int, int] = {}
+    visiting: set[int] = set()
+
+    def count(uid: int) -> int:
+        cached = memo.get(uid)
+        if cached is not None:
+            return cached
+        gd = groups.get(uid)
+        if gd is None or uid in visiting:
+            return 0
+        visiting.add(uid)
+        below = [count(ch.child_uid) for ch in _shown_children(gd, skip_helpers)]
+        visiting.remove(uid)
+        total = int(_draws_model(gd, skip_helpers)) + (max(below, default=0) if gd.random_select else sum(below))
+        memo[uid] = total
+        return total
+
+    return count
+
+
+def _draws_model(gd: ObjlibGroupDef, skip_helpers: bool) -> bool:
+    if not gd.mset_path:
+        return False
+    return not (skip_helpers and (gd.hidden or is_collision_or_helper_name(gd.name, gd.model_name)))
+
+
+def _shown_children(gd: ObjlibGroupDef, skip_helpers: bool) -> List[ObjlibChildRef]:
+    if not skip_helpers:
+        return gd.children
+    return [ch for ch in gd.children if not is_collision_or_helper_name(ch.name)]
+
+
+@dataclass(slots=True, frozen=True)
+class _Inherited:
+    """What a chain of nested groups passes down to its models."""
+
+    material_swaps: Dict[str, str] = field(default_factory=dict)
+    texture_swaps: Dict[str, str] = field(default_factory=dict)
+    material_values: Dict[str, Tuple[float, ...]] = field(default_factory=dict)
+    tint_hsv: Optional[Vec3] = None
+    tint_offset: Vec3 = (0.0, 0.0, 0.0)
+
+    def under(self, gd: ObjlibGroupDef) -> "_Inherited":
+        """Add one nested group. Swaps chain from the inside out; for the rest the inner group wins."""
+        offset = self.tint_offset
+        if gd.tint_offset_hsv is not None:
+            offset = tuple(a + b for a, b in zip(offset, gd.tint_offset_hsv))  # type: ignore[assignment]
+        return _Inherited(
+            compose_swaps(gd.material_swaps, self.material_swaps) if gd.material_swaps else self.material_swaps,
+            compose_swaps(gd.texture_swaps, self.texture_swaps) if gd.texture_swaps else self.texture_swaps,
+            {**self.material_values, **gd.material_values} if gd.material_values else self.material_values,
+            gd.tint_hsv if gd.tint_hsv is not None else self.tint_hsv,
+            offset,
+        )
+
+    def tint(self) -> Optional[Vec3]:
+        if self.tint_hsv is None and not any(self.tint_offset):
+            return None
+        h, s, v = self.tint_hsv or (0.0, 0.0, 1.0)
+        dh, ds, dv = self.tint_offset
+        return hsv_to_tint((h + dh, s + ds, v + dv))
 
 
 class StoPropCatalog:
@@ -283,7 +436,6 @@ class StoPropCatalog:
         self._by_id: Dict[str, PropEntry] = {}
         self._objlib_groups: Dict[int, ObjlibGroupDef] = {}
         self._dyncostume_parts: Dict[str, Tuple[str, List[PropPartSpec]]] = {}
-        self._costume_prop_ids: Dict[str, str] = {}
         self._mset_by_stem: Dict[str, str] = {}
         self._skel_by_stem: Dict[str, str] = {}
         self._costume_skel_map: Dict[str, str] = {}
@@ -308,6 +460,15 @@ class StoPropCatalog:
             except Exception:
                 self._player_costumes = None
 
+    def _part_model(self, name: str) -> Optional[Tuple[str, str]]:
+        """``(mset path, model)`` of a Dyncostume part's ``Geometry`` or ``Geometry.Model``."""
+        stem, _dot, model = name.partition(".")
+        hit = self.model_headers.resolve_model_mset(name if model else f"{stem}.{stem}")
+        if hit is None:  # not in Modelheaders: the file itself may still hold the model
+            path = self._mset_by_stem.get(stem.strip().lower())
+            hit = (path, (model or stem).strip()) if path else None
+        return hit
+
     def _build(self) -> None:
         mset_by_stem: Dict[str, str] = {}
         for p in self.vfs.mset_paths:
@@ -326,7 +487,7 @@ class StoPropCatalog:
         # 2. Dyncostume.Bin animated props/drones/FX objects
         if self.vfs.exists("Bin/Dyncostume.Bin"):
             dc_blob = self.vfs.read_bytes("Bin/Dyncostume.Bin")
-            for name, skel_name, parts in parse_dyncostume_bin(dc_blob, mset_by_stem):
+            for name, skel_name, parts in parse_dyncostume_bin(dc_blob, self._part_model):
                 low_n = name.lower()
                 self._dyncostume_parts[low_n] = (skel_name, parts)
                 skel_path = (
@@ -349,12 +510,7 @@ class StoPropCatalog:
                 )
 
         # 3. Playercostume.Bin animated Objects, Turrets, and Drones
-        if self._player_costumes is None and self.vfs.exists("Bin/Playercostume.Bin"):
-            try:
-                self._player_costumes = PackedStructBin(self.vfs.read_bytes("Bin/Playercostume.Bin"))
-            except Exception:
-                self._player_costumes = None
-
+        self._load_player_costumes()
         if self._player_costumes is not None:
             for name, filepath, _ofs in self._player_costumes.entries:
                 low_fp = filepath.replace("\\", "/").lower()
@@ -362,10 +518,9 @@ class StoPropCatalog:
                     continue
                 if name.lower().endswith("_unlock"):
                     continue
-                parts, skel_name, skel_path = self._inspect_costume_prop(name)
+                parts, skel_name, skel_path = self._costume_prop_parts(name)
                 if not parts:
                     continue
-                self._costume_prop_ids[name.lower()] = name
                 scope = filepath.replace("\\", "/").rsplit("/", 1)[0]
                 entries.append(
                     PropEntry(
@@ -399,146 +554,36 @@ class StoPropCatalog:
         self._by_id = {e.prop_id.lower(): e for e in entries}
 
     def _load_objlib(self, entries: List[PropEntry]) -> None:
-        blob = self.vfs.read_bytes("Bin/Objlib.Bin")
-        pos = get_parsen_payload_start(blob)
-        groups: Dict[int, ObjlibGroupDef] = {}
-        mh = self.model_headers
-        res = self.resolver
-
-        for rec in iter_inline_records(blob, pos):
-            if len(rec) < 40:
-                continue
-            (uid,) = struct.unpack_from("<i", rec, 0)
-            name, p1 = read_pstr(rec, 4)
-            if p1 + 6 > len(rec):
-                continue
-            scope, p2 = read_pstr(rec, p1 + 4)
-            if p2 + 4 > len(rec):
-                continue
-            _tags, p3 = read_pstr(rec, p2)
-            cc_off = p3 + 25
-            if cc_off + 4 > len(rec):
-                continue
-            (child_cnt,) = struct.unpack_from("<I", rec, cc_off)
-            if child_cnt > 5000:
-                continue
-            q = cc_off + 4
-            children: List[ObjlibChildRef] = []
-            ok = True
-            for _ in range(child_cnt):
-                if q + 4 > len(rec):
-                    ok = False
-                    break
-                (csz,) = struct.unpack_from("<I", rec, q)
-                cend = q + 4 + csz
-                if cend > len(rec) or csz < 12:
-                    ok = False
-                    break
-                sub = rec[q + 4 : cend]
-                (cuid,) = struct.unpack_from("<i", sub, 0)
-                # Two padded strings precede the transform. Most refs leave the first empty and
-                # name the instance in the second; about half (e.g. the orbital platform kits)
-                # do the reverse, so the transform offset depends on both lengths.
-                first, sq = read_pstr(sub, 4)
-                second, sq = read_pstr(sub, sq)
-                cname = second or first
-                pos3 = (0.0, 0.0, 0.0)
-                rot3 = (0.0, 0.0, 0.0)
-                scl3 = (1.0, 1.0, 1.0)
-                if sq + 36 <= len(sub):
-                    fl = struct.unpack_from("<9f", sub, sq)
-                    pos3 = (float(fl[0]), float(fl[1]), float(fl[2]))
-                    rot3 = (float(fl[3]), float(fl[4]), float(fl[5]))
-                    scl3 = (float(fl[6]), float(fl[7]), float(fl[8]))
-                children.append(ObjlibChildRef(cuid, cname, pos3, rot3, scl3))
-                q = cend
-            if not ok:
-                continue
-
-            tail = rec[q:]
-            model_name = ""
-            mset_path = ""
-            if len(tail) > 640:
-                tail_slice = tail[640:]
-            else:
-                tail_slice = tail
-            for m in _STR_SCAN_RE.findall(tail_slice):
-                s = m.decode("ascii", errors="ignore")
-                hit = mh.resolve_model_mset(s)
-                if hit is not None:
-                    mset_path, model_name = hit
-                    break
-
-            swaps = parse_objlib_material_swaps(tail, res) if len(tail) > 680 else {}
-            anim = parse_objlib_anim(rec, q)
-            groups[uid] = ObjlibGroupDef(
-                uid=uid,
-                name=name,
-                scope=scope,
-                tags="",
-                children=children,
-                model_name=model_name,
-                mset_path=mset_path,
-                material_swaps=swaps,
-                anim=anim,
-            )
-
+        groups = parse_objlib_bin(self.vfs.read_bytes("Bin/Objlib.Bin"), self.model_headers.resolve_model_mset)
         self._objlib_groups = groups
-        del blob
 
-        # Memoized non-collision mesh count across the GroupDef graph
-        memo_counts: Dict[int, int] = {}
-        visiting: set[int] = set()
-
-        def _count_meshes(g_uid: int) -> int:
-            cached = memo_counts.get(g_uid)
-            if cached is not None:
-                return cached
-            if g_uid in visiting:
-                return 0
-            gd = groups.get(g_uid)
-            if gd is None:
-                return 0
-            visiting.add(g_uid)
-            total = 0
-            if gd.mset_path and not is_collision_or_helper_name(gd.name, gd.model_name):
-                total += 1
-            for ch in gd.children:
-                if is_collision_or_helper_name(ch.name):
-                    continue
-                total += _count_meshes(ch.child_uid)
-            visiting.remove(g_uid)
-            memo_counts[g_uid] = total
-            return total
-
+        count_meshes = mesh_counter(groups)
         memo_anim: Dict[int, int] = {}
+        visiting: set[int] = set()
 
         def _count_animated(g_uid: int) -> int:
             """Animated groups (with geometry below them) in the expanded tree, with repeats."""
             cached = memo_anim.get(g_uid)
             if cached is not None:
                 return cached
-            if g_uid in visiting:
-                return 0
             gd = groups.get(g_uid)
-            if gd is None:
+            if gd is None or g_uid in visiting:
                 return 0
-            total = 1 if gd.anim is not None and _count_meshes(g_uid) > 0 else 0
             visiting.add(g_uid)
-            for ch in gd.children:
-                if not is_collision_or_helper_name(ch.name):
-                    total += _count_animated(ch.child_uid)
+            below = [_count_animated(ch.child_uid) for ch in _shown_children(gd, True)]
             visiting.remove(g_uid)
+            total = 1 if gd.anim is not None and count_meshes(g_uid) > 0 else 0
+            total += max(below, default=0) if gd.random_select else sum(below)
             memo_anim[g_uid] = total
             return total
 
         for uid, gd in groups.items():
-            if not gd.name or is_collision_or_helper_name(gd.name, gd.model_name):
+            if not gd.name or is_collision_or_helper_name(gd.name):
                 continue
             low_scope = gd.scope.lower()
             if low_scope.startswith("encounters/ugc/"):
                 continue
-            mcnt = _count_meshes(uid)
+            mcnt = count_meshes(uid)
             if mcnt <= 0:
                 continue
             low_name = gd.name.lower()
@@ -565,64 +610,44 @@ class StoPropCatalog:
                 )
             )
 
-    def _inspect_costume_prop(self, costume_id: str) -> Tuple[List[PropPartSpec], str, Optional[str]]:
+    def _skin_color_of(self, costume_id: str) -> Tuple[int, int, int, int]:
+        """The skin colour for a dynamic costume. It stores none, and the ``Color0`` of its skin parts is
+        their clothing colour. Most humanoids share their name with a player costume that has it; the
+        others stay untinted (white).
+        """
+        record = decode_costume(self._player_costumes, costume_id) if self._player_costumes is not None else None
+        return (record.skin_color if record is not None else None) or (255, 255, 255, 255)
+
+    def _costume_prop_parts(self, costume_id: str) -> Tuple[List[PropPartSpec], str, Optional[str]]:
+        """``(parts, skeleton name, .skel path)`` of a costume from Playercostume.Bin."""
         if self._player_costumes is None:
             return [], "", None
-        strings = self._player_costumes.get_strings(costume_id)
-        if not strings:
+        record = decode_costume(self._player_costumes, costume_id, self.resolver.material_db.costume_texture)
+        if record is None:
             return [], "", None
-        cskel = ""
-        if len(strings) > 3:
-            cand = strings[3].strip()
-            if cand.lower() in self._costume_skel_map or cand.lower() in self._skel_by_stem:
-                cskel = cand
-        if not cskel:
-            for st in strings[2:8]:
-                low_c = st.strip().lower()
-                if low_c in self._costume_skel_map or low_c in self._skel_by_stem:
-                    cskel = st.strip()
-                    break
-
-        parts: List[PropPartSpec] = []
-        seen_cgeo: set[str] = set()
-        last_has_mat = False
-        for s in strings:
-            cg: Optional[CostumeGeoRecord] = self.resolver.get_cgeo(s)
-            if cg is not None:
-                low_cg = cg.name.lower()
-                if low_cg in seen_cgeo:
-                    last_has_mat = True
-                    continue
-                seen_cgeo.add(low_cg)
-                mp = None
-                for cand in (cg.mset_name, cg.name, cg.model_name):
-                    low = cand.strip().lower()
-                    if low and low in self._mset_by_stem:
-                        mp = self._mset_by_stem[low]
-                        break
-                if not mp:
-                    last_has_mat = True
-                    continue
-                parts.append(
-                    PropPartSpec(
-                        bone=cg.bone,
-                        mset_path=mp,
-                        model_name=cg.model_name,
-                        material_name=cg.materials[0] if cg.materials else "",
-                    )
-                )
-                last_has_mat = False
-                continue
-            if parts and not last_has_mat and self.resolver.has_material_def(s):
-                parts[-1].material_name = s
-                last_has_mat = True
-
+        if not record.parts:
+            # Two objects have no parts: an effect named like a costume geometry brings the model in
+            white = ((255, 255, 255, 255),) * 4
+            names = [s for s in self._player_costumes.get_strings(costume_id) if self.resolver.get_cgeo(s) is not None]
+            record.parts = [CostumePart("", s, "", (), white) for s in names]
+        parts = [
+            PropPartSpec(
+                bone=p.bone,
+                mset_path=p.mset_path,
+                model_name=p.model_name,
+                material_name=p.material_name,
+                ctex_names=p.ctex_names,
+                colors=p.colors,
+                skin_color=p.skin_color,
+                overrides=p.overrides,
+            )
+            for p in costume_parts(record, self.resolver, self._mset_by_stem)
+        ]
+        skel = record.skeleton.strip()
         skel_path = (
-            resolve_skeleton_by_name(self.vfs, cskel, self._costume_skel_map, self._skel_by_stem)
-            if cskel
-            else None
+            resolve_skeleton_by_name(self.vfs, skel, self._costume_skel_map, self._skel_by_stem) if skel else None
         )
-        return parts, cskel, skel_path
+        return parts, skel, skel_path
 
     def resolve_objlib_tree(
         self,
@@ -648,102 +673,65 @@ class StoPropCatalog:
         depth_cap = max_depth if max_depth > 0 else None
         inst_cap = max_instances if max_instances > 0 else None
         visiting: set[int] = set()
-        count_memo: Dict[int, int] = {}
+        count_meshes = mesh_counter(groups, skip_collision)
 
-        def _subtree_meshes(g_uid: int, counting: set[int]) -> int:
-            """Mesh instances a GroupDef would expand to with no limits (memoized, cycle-safe)."""
-            cached = count_memo.get(g_uid)
-            if cached is not None:
-                return cached
-            gd = groups.get(g_uid)
-            if gd is None or g_uid in counting:
-                return 0
-            if skip_collision and is_collision_or_helper_name(gd.name, gd.model_name):
-                count_memo[g_uid] = 0
-                return 0
-            counting.add(g_uid)
-            total = 1 if gd.mset_path else 0
-            for ch in gd.children:
-                if skip_collision and is_collision_or_helper_name(ch.name):
-                    continue
-                total += _subtree_meshes(ch.child_uid, counting)
-            counting.discard(g_uid)
-            count_memo[g_uid] = total
-            return total
-
-        def _build(
-            cur_uid: int,
-            node_name: str,
-            pos: Tuple[float, float, float],
-            rot_pyr: Tuple[float, float, float],
-            scl: Tuple[float, float, float],
-            inherited_swaps: Dict[str, str],
-            depth: int,
-        ) -> Optional[ObjlibInstanceNode]:
-            gd = groups.get(cur_uid)
+        def _build(ref: ObjlibChildRef, above: _Inherited, path: str, depth: int) -> Optional[ObjlibInstanceNode]:
+            gd = groups.get(ref.child_uid)
             if gd is None:
                 return None
-            if cur_uid in visiting:
+            if gd.uid in visiting:
                 stats.cycles_skipped += 1
-                return None
-            if skip_collision and is_collision_or_helper_name(node_name or gd.name, gd.model_name):
                 return None
             if depth_cap is not None and depth > depth_cap:
                 stats.skipped_by_depth_limit += 1
                 return None
             if inst_cap is not None and stats.instances >= inst_cap:
-                stats.skipped_by_instance_limit += _subtree_meshes(cur_uid, set())
+                stats.skipped_by_instance_limit += count_meshes(gd.uid)
                 return None
             stats.deepest_level = max(stats.deepest_level, depth)
 
-            merged_swaps = dict(inherited_swaps)
-            if gd.material_swaps:
-                merged_swaps.update(gd.material_swaps)
-
-            has_self_mesh = bool(gd.mset_path) and not (
-                skip_collision and is_collision_or_helper_name(gd.name, gd.model_name)
-            )
-            if has_self_mesh:
+            own = above.under(gd)
+            draws = _draws_model(gd, skip_collision)
+            if draws:
                 stats.instances += 1
 
-            visiting.add(cur_uid)
-            child_nodes: List[ObjlibInstanceNode] = []
-            for ch in gd.children:
-                if skip_collision and is_collision_or_helper_name(ch.name):
-                    continue
-                cnode = _build(
-                    ch.child_uid,
-                    ch.name or str(ch.child_uid),
-                    ch.pos,
-                    ch.rot_pyr,
-                    ch.scale,
-                    merged_swaps,
-                    depth + 1,
-                )
-                if cnode is not None:
-                    child_nodes.append(cnode)
-            visiting.remove(cur_uid)
-
-            if not has_self_mesh and not child_nodes:
+            shown = list(enumerate(_shown_children(gd, skip_collision)))
+            if gd.random_select:
+                # The game picks an alternative at random; here the same place always gets the same one.
+                shown = [ic for ic in shown if count_meshes(ic[1].child_uid) > 0]
+                if shown:
+                    shown = [shown[zlib.crc32(path.encode("utf-8", "replace")) % len(shown)]]
+            visiting.add(gd.uid)
+            nodes = [
+                node
+                for i, ch in shown
+                if (node := _build(ch, own, f"{path}/{i}:{ch.child_uid}", depth + 1)) is not None
+            ]
+            visiting.remove(gd.uid)
+            if not draws and not nodes:
                 return None
-
             return ObjlibInstanceNode(
-                name=node_name or gd.name,
-                uid=cur_uid,
-                pos=pos,
-                rot_pyr=rot_pyr,
-                scale=scl,
-                mset_path=gd.mset_path if has_self_mesh else "",
-                model_name=gd.model_name if has_self_mesh else "",
-                material_swaps=merged_swaps,
-                children=child_nodes,
+                name=ref.name or gd.name,
+                uid=gd.uid,
+                pos=ref.pos,
+                rot_pyr=ref.rot_pyr,
+                scale=ref.scale,
+                mset_path=gd.mset_path if draws else "",
+                model_name=gd.model_name if draws else "",
+                material_swaps=own.material_swaps,
+                children=nodes,
                 anim=gd.anim,
+                model_scale=gd.model_scale,
+                texture_swaps=own.texture_swaps,
+                material_values=own.material_values,
+                tint=own.tint(),
             )
 
         root_gd = groups.get(uid)
-        if root_gd is None:
+        if root_gd is None or (skip_collision and is_collision_or_helper_name(root_gd.name)):
             return None
-        return _build(uid, root_gd.name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), {}, 0)
+        root = ObjlibChildRef(uid, root_gd.name, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+        return _build(root, _Inherited(), str(uid), 0)
 
     def resolve_animated_prop_parts(self, entry: PropEntry) -> Tuple[List[PropPartSpec], Optional[str]]:
         self.ensure_loaded()
@@ -753,10 +741,11 @@ class StoPropCatalog:
             if hit is None:
                 return [], None
             _skel_name, parts = hit
-            return list(parts), entry.skel_path or None
+            skin = self._skin_color_of(raw_name)
+            return [replace(p, skin_color=skin, as_costume=False) for p in parts], entry.skel_path or None
         if entry.source == "costume_prop":
             raw_name = entry.prop_id.split(":", 1)[-1]
-            parts, _cskel, skel_path = self._inspect_costume_prop(raw_name)
+            parts, _cskel, skel_path = self._costume_prop_parts(raw_name)
             return parts, skel_path
         return [], None
 
@@ -769,7 +758,7 @@ class StoPropCatalog:
         limit: int = 0,
     ) -> List[PropEntry]:
         """Search props. ``category`` "PREFABS" lists the Prefabs browser (``PropEntry.is_prefab``);
-        "ALL" lists everything else. ``only_animated`` means skeletal (.Atrk) animations for props,
+        "ALL" lists every entry outside category PREFABS (single animated objects are in both). ``only_animated`` means skeletal (.Atrk) animations for props,
         and looping animated parts for prefabs. ``limit`` 0 = no limit."""
         self.ensure_loaded()
         q = query.strip().lower()

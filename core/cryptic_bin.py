@@ -8,7 +8,6 @@ from typing import Dict, Iterator, List, Optional, Tuple
 from .hogg import StoVfs
 
 _WTAB = (4, 9, 14, 32)
-_C3_MAP = {5: 4, 3: 3, 1: 2}
 
 
 def get_parsen_payload_start(blob: bytes) -> int:
@@ -239,8 +238,7 @@ class PackedStructBin:
         """Raw bit stream of record ``name`` as ``(value, bit_count)``, bit 0 = first bit of the record.
 
         The string-index list decoded by :meth:`get_strings` is only the start of a record. The rest
-        holds the struct's other fields, for example material op-input values (see
-        ``core/terrain.py: decode_leading_float_inputs``).
+        holds the struct's other fields (:meth:`decode_record` reads them with a schema).
         """
         idx = self._by_name.get(name.strip().lower())
         if idx is None:
@@ -312,16 +310,14 @@ class PackedStructBin:
             p += nb
             return v
 
-        c3 = ru(3)
-        if c3 == 7:
-            c4 = ru(4)
-            if c4 < 15:
-                cnt = 4 + c4
-            else:
-                c8 = ru(8)
-                cnt = (19 + c8) if c8 < 255 else (19 + 255 + ru(16))
-        else:
-            cnt = _C3_MAP.get(c3, c3)
+        # The number of strings, packed: fields of 1, 2, 4, 8 and 16 bits are added up until one is
+        # not all ones ("0" = 0, "1 00" = 1, "1 01" = 2, "1 10" = 3, "1 11 0000" = 4, ...).
+        cnt = 0
+        for nb in (1, 2, 4, 8, 16):
+            v = ru(nb)
+            cnt += v
+            if v < (1 << nb) - 1:
+                break
 
         if cnt <= 0 or p + 15 > total_bits:
             return []

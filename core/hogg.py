@@ -163,6 +163,8 @@ class HoggArchive:
         _p0, _h0, unp0, _flg0 = struct.unpack_from("<IIII", ea_raw, ea0 * 16)
         f.seek(off0)
         dl_raw = f.read(sz0)
+        if len(dl_raw) < sz0:
+            raise ValueError(f"{self.filepath} is cut off: its list of file names is missing")
         if unp0 > 0:
             dl_raw = zlib.decompress(dl_raw)
 
@@ -173,8 +175,8 @@ class HoggArchive:
         entries = self.entries
         for i in range(1, n_fl):
             off, sz, ts, cs, _u4, _u5, ea_id = struct.unpack_from("<QIIIIII", fl_raw, i * 32)
-            if sz == 0 or ea_id == 0xFFFFFFFF or ea_id >= n_ea:
-                continue
+            if sz in (0, 0xFFFFFFFF) or ea_id >= n_ea:
+                continue  # a free slot
             pid, hid, unp, flg = struct.unpack_from("<IIII", ea_raw, ea_id * 16)
             if pid >= dl_len or not datalist[pid]:
                 continue

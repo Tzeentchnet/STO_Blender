@@ -11,22 +11,19 @@ F-curve repeats on its own period without mixing with the others::
                     └── meshes / child groups
 
 Only the stages a node uses are created. Each F-curve holds one period of keys and a Cycles
-modifier (``REPEAT_OFFSET`` for spins, so the angle keeps growing).
+modifier (``REPEAT_OFFSET`` for spins, so the angle keeps growing). Keys are placed for 30 fps, and
+the scene is set to it: a later import of rigged clips does the same, so loops keep their speed.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional
 
+from ..core.atrk import STO_FPS
 from ..core.world_anim import AnimLoop, LoopCurve, loop_curves, phase_seconds
-from .anim_builder import _ensure_fcurve, _get_or_create_fcurves_collection
+from .anim_builder import _ensure_fcurve, _get_or_create_fcurves_collection, use_game_fps
 
 _STAGES = (("translate", "Move"), ("sway", "Sway"), ("spin", "Spin"), ("scale", "Pulse"))
-
-
-def scene_fps(scene) -> float:
-    r = scene.render
-    return float(r.fps) / float(r.fps_base or 1.0)
 
 
 def _apply_curves(bpy, ob, curves: List[LoopCurve]) -> None:
@@ -69,12 +66,12 @@ def build_anim_chain(
     """Animate ``node_ob`` with ``anim``. Returns the object that the node's contents should be
     parented to (the innermost chain empty, or ``node_ob`` itself if it needs no chain)."""
     scene = bpy.context.scene
-    fps = scene_fps(scene)
+    use_game_fps(scene)
     start = float(scene.frame_start if start_frame is None else start_frame)
     rest = tuple(node_ob.location)
     curves = loop_curves(
         anim,
-        fps=fps,
+        fps=STO_FPS,
         scale=scale,
         phase=phase_seconds(anim, phase_key or node_ob.name),
         rest_location=rest,  # type: ignore[arg-type]

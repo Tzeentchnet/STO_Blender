@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import pytest
@@ -747,3 +748,90 @@ def test_aetherian_fx_costumes():
         assert cat.resolve_fx_costumes(rica.skeleton_name, rica_bones) == []
     finally:
         vfs.close()
+
+
+def test_mountpoint_rotation_convention():
+    from STO_Blender.core.skel import _quat_rotate_vec3, mountpoint_quat
+
+    def turned(pyr, v):
+        return _quat_rotate_vec3(mountpoint_quat(pyr), v)
+
+    r = math.radians(90)
+    assert turned((0, 0, 0), (1, 2, 3)) == pytest.approx((1, 2, 3))
+    assert turned((0, r, 0), (0, 0, 1)) == pytest.approx((1, 0, 0), abs=1e-9)  # yaw as on a map
+    assert turned((r, 0, 0), (0, 0, 1)) == pytest.approx((0, 1, 0), abs=1e-9)  # pitch reversed
+    assert turned((0, 0, r), (1, 0, 0)) == pytest.approx((0, -1, 0), abs=1e-9)  # roll reversed
+
+
+def test_mountpoints_turn_direct_parts_and_only_move_wrapped_ones():
+    from STO_Blender.core.skel import BoneNode, SkeletonData, mountpoint_quat
+
+    still = (0.0, 0.0, 0.0, 1.0)
+    bones = [("Hull", -1, (0, 0, 0)), ("Nacellel", 0, (1, 0, 0)), ("Basesaucer", 0, (0, 0, 5)), ("Saucer", 2, (0, 0, 0))]
+    skel = SkeletonData("s", [BoneNode(i, p, n, tuple(map(float, xyz)), still, 0) for i, (n, p, xyz) in enumerate(bones)])
+    mps = {"hull": {"nacellel": (2.0, 0.0, 0.0, 0.0, 1.0, 0.0), "saucer": (0.0, 1.0, 7.0, 0.0, 3.0, 0.0)}}
+    out = apply_mountpoint_overrides(skel, mps, part_bones=["hull", "nacellel", "saucer"])
+    _hull, nacelle, base, saucer = out.bones
+    assert nacelle.local_pos == (2.0, 0.0, 0.0) and nacelle.local_quat == mountpoint_quat((0.0, 1.0, 0.0))
+    assert (nacelle.skel_pos, nacelle.skel_quat, nacelle.mounted_bone) == ((1.0, 0.0, 0.0), still, "Nacellel")
+    assert base.local_pos == (0.0, 1.0, 7.0) and base.local_quat == still
+    assert (base.skel_pos, base.mounted_bone) == ((0.0, 0.0, 5.0), "Saucer")
+    assert saucer.skel_pos is None and skel.bones[1].local_pos == (1.0, 0.0, 0.0)
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_clips_start_from_the_skeleton_not_from_the_mountpoint():
+    """The saucer flies from the skeleton's rest position to exactly the hull's mountpoint."""
+    from STO_Blender.core.atrk import parse_atrk_bytes
+
+    clip = "animation_library/space/ships/ship_fc3r/ship_fc3r_combine.atrk"
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        path = next((p for p in vfs.atrk_paths if p.lower().endswith("ship_fc3r_combine.atrk")), clip)
+        if not vfs.exists(path):
+            pytest.skip("clip not in this install")
+        cat = StoShipCatalog(vfs, StoMaterialResolver(vfs))
+        mh = StoModelHeaders(vfs)
+        cat.ensure_loaded()
+        mh.ensure_loaded()
+        _parts, _path, _raw, ov = _assemble_overridden_skel(vfs, cat, mh, "Ship_Fed_Fc3r_Type2")
+        saucer = next(b for b in ov.bones if b.name.lower() == "saucer")
+        track = next(t for t in parse_atrk_bytes(vfs.read_bytes(path)).tracks if t.bone_name.lower() == "saucer")
+        end = [a + b for a, b in zip(saucer.skel_pos, track.pos_values[-1])]
+        assert end == pytest.approx(saucer.local_pos, abs=0.1)
+        assert abs(saucer.skel_pos[2] - saucer.local_pos[2]) > 200
+    finally:
+        vfs.close()
+
+
+@pytest.mark.skipif(PIGGS_DIR is None, reason="STO Live piggs directory not present")
+def test_costume_skeletons_follow_the_game_tables():
+    from STO_Blender.core.skeletons import load_costume_skeleton_map
+
+    vfs = StoVfs(PIGGS_DIR)
+    try:
+        table = load_costume_skeleton_map(vfs)
+        assert len(table) > 500 and all(p.lower().endswith(".skel") and vfs.exists(p) for p in table.values())
+    finally:
+        vfs.close()
+
+
+def test_packed_string_list_counts():
+    """A record's string count is a packed integer: fields of 1, 2, 4, 8 bits, each all ones to go on."""
+    from test_zones import BitWriter
+
+    from STO_Blender.core.cryptic_bin import PackedStructBin
+
+    db = PackedStructBin.__new__(PackedStructBin)
+    db._pss_ver, db._strs = 0, [f"s{i}" for i in range(40)]
+    for count in (0, 1, 2, 3, 4, 5, 18, 19, 30):
+        w = BitWriter()
+        w.write(16, 16)  # where the list starts
+        w.write_packed(count, 1)
+        if count:
+            w.write(3, 15)
+        for _ in range(count - 1):
+            w.write(1, 1)  # "the next string"
+        w.write(0, 64)
+        db._pss_data = w.bytes()
+        assert db._decode_slice(0, len(db._pss_data) * 8) == [f"s{3 + i}" for i in range(count)], count

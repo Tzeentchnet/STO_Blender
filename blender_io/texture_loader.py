@@ -29,7 +29,7 @@ from ..core.wtex import (
 )
 
 
-_STO_IMAGE_VERSION = 4
+_STO_IMAGE_VERSION = 5
 _UNSAFE_FILE_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -44,6 +44,7 @@ def _find_cached(bpy, cache_key: str, colorspace: str, use_alpha: bool, raw: boo
             and existing.get("sto_has_gloss_alpha") is not None
             and existing.get("sto_has_lumi_g") is not None
             and existing.get("sto_has_alpha_b") is not None
+            and existing.get("sto_has_alpha") is not None
         ):
             return existing
     return None
@@ -122,6 +123,8 @@ def _tag_image(img, tex: DecodedTexture, cache_key: str, colorspace: str, use_al
     a_chan = tex.rgba[:, :, 3]
     a_mean = float(a_chan.mean())
     img["sto_alpha_mean"] = a_mean
+    # False: alpha is 1 everywhere (no alpha stored), so a material reading it is solid.
+    img["sto_has_alpha"] = bool(float(a_chan.min()) < 0.98)
     img["sto_has_gloss_alpha"] = bool(float(a_chan.std()) > 0.01 or a_mean < 0.99)
     img["sto_has_lumi_g"] = bool(float(g_chan.max()) > 0.02)
     img["sto_has_alpha_b"] = bool(
@@ -198,6 +201,14 @@ def load_vfs_texture(
     if session_cache is not None and key in session_cache:
         return session_cache[key]
 
+    import bpy
+
+    existing = _find_cached(bpy, vfs_path, colorspace, use_alpha, raw)  # before the slow decoding
+    if existing is not None:
+        if session_cache is not None:
+            session_cache[key] = existing
+        return existing
+
     data = vfs.read_bytes(vfs_path)
     stem = vfs_path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
     tex = decode_texture_bytes(
@@ -208,17 +219,16 @@ def load_vfs_texture(
         decode_pixels=False,
         reconstruct_normals=not raw,
     )
+    if tex.dxt5nm is None and vfs_path.lower().endswith(".htex"):
+        tex.dxt5nm = _sibling_wtex_dxt5nm(vfs, stem)  # known before the pixels are looked at
     img = create_blender_image(
         tex,
         colorspace=colorspace,
         use_alpha=use_alpha,
         pack_into_blend=pack_into_blend,
     )
-    dxt5nm = tex.dxt5nm
-    if dxt5nm is None and vfs_path.lower().endswith(".htex"):
-        dxt5nm = _sibling_wtex_dxt5nm(vfs, stem)
-    if dxt5nm is not None:
-        img["sto_dxt5nm"] = dxt5nm
+    if tex.dxt5nm is not None:
+        img["sto_dxt5nm"] = tex.dxt5nm
     if session_cache is not None:
         session_cache[key] = img
     return img

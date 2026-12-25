@@ -12,10 +12,12 @@ from .cryptic_bin import PackedStructBin, iter_inline_records, load_english_mess
 from .fx_costumes import FxTransform, StoFxCostumeIndex
 from .hogg import StoVfs
 from .index_cache import restore_catalog_state, save_catalog_state
+from .material_db import MaterialOverrides
 from .materials import CostumeGeoRecord, StoMaterialResolver
 from .modelheaders import StoModelHeaders
 from .mset import parse_mset_bytes
-from .player_costume import decode_costume
+from .player_costume import CostumeRecord, decode_costume
+from .skeletons import load_costume_skeleton_map
 from .vanity_shields import StoVanityShieldIndex, VanityShield
 
 _STR_SCAN_RE = re.compile(rb"[\x20-\x7e]{3,160}")
@@ -35,6 +37,7 @@ class ShipPartSpec:
     part_kind: str  # "hull", "winpod", "decal"
     ctex_names: Tuple[str, ...] = ()
     colors: Optional[Tuple[Tuple[int, int, int, int], ...]] = None
+    overrides: Optional[MaterialOverrides] = None  # the costume's changes to the material's constants
 
 
 @dataclass(slots=True)
@@ -204,6 +207,7 @@ class StoShipCatalog:
         self._mset_by_stem: Dict[str, str] = {}
         self._skel_by_stem: Dict[str, str] = {}
         self._skel_resolve_cache: Dict[Tuple[str, str], Optional[str]] = {}
+        self._costume_skel_map: Dict[str, str] = {}  # lowercase costume skeleton name -> .skel path
         self._fx_index: Optional[StoFxCostumeIndex] = None
         self._costume_names: Optional[Dict[str, str]] = None  # lowercase -> Playercostume.Bin record name
         self._vanity_index: Optional[StoVanityShieldIndex] = None
@@ -246,6 +250,7 @@ class StoShipCatalog:
                 skel_by_stem[stem] = sk
         self._skel_by_stem = skel_by_stem
         self._skel_resolve_cache.clear()
+        self._costume_skel_map = load_costume_skeleton_map(self.vfs)
 
         # Load Playercostume.Bin
         if self.vfs.exists("Bin/Playercostume.Bin"):
@@ -593,7 +598,14 @@ class StoShipCatalog:
         return None
 
     def resolve_skeleton_path(self, skeleton_name: str, fallback_code: str = "") -> Optional[str]:
+        """The .skel of a costume skeleton, as the client looks it up (``core/skeletons.py``).
+
+        A name missing from those tables (a kit found only by its files has none) is matched against
+        the .skel file names instead, then ``fallback_code``.
+        """
         q = skeleton_name.strip().lower()
+        if q in self._costume_skel_map:
+            return self._costume_skel_map[q]
         fc = fallback_code.strip().lower()
         cache_key = (q, fc)
         if cache_key in self._skel_resolve_cache:
@@ -634,6 +646,9 @@ class StoShipCatalog:
         self._skel_resolve_cache[cache_key] = hit
         return hit
 
+    def _decode_costume(self, costume_id: str) -> Optional[CostumeRecord]:
+        return decode_costume(self._player_costumes, costume_id, self.resolver.material_db.costume_texture)
+
     def _parts_from_record(self, record) -> List[ShipPartSpec]:
         """Ship parts of a decoded costume: each with its CGEO, CMAT, CTEX choices and colours."""
         parts: List[ShipPartSpec] = []
@@ -662,6 +677,7 @@ class StoShipCatalog:
                     part_kind=classify_ship_part_kind(cg.name, cg.bone, mset_path),
                     ctex_names=cp.ctex_names,
                     colors=cp.colors,
+                    overrides=cp.overrides or None,
                 )
             )
         return parts
@@ -686,7 +702,7 @@ class StoShipCatalog:
         records: Dict[str, object] = {}
         for att in attachments:
             if att.costume_id not in records:
-                records[att.costume_id] = decode_costume(self._player_costumes, att.costume_id)
+                records[att.costume_id] = self._decode_costume(att.costume_id)
             record = records[att.costume_id]
             if record is None or not record.skeleton:
                 continue
@@ -735,7 +751,7 @@ class StoShipCatalog:
         if self._player_costumes is None:
             return [], None
 
-        record = decode_costume(self._player_costumes, entry.costume_id)
+        record = self._decode_costume(entry.costume_id)
         if record is not None and record.parts:
             parts = self._parts_from_record(record)
             if parts:
@@ -930,12 +946,11 @@ class StoShipCatalog:
         Only hull parts whose Costumegeometry record lists two or more materials offer a choice; a one-item
         list is a fixed piece (the Constitution's `Tos_Nacelle_Outer` caps). Offered are the materials listed
         by at least half as many of those parts as the most-listed material (Rb3's 14, from "Aged Romulan"
-        to "T'Varo"; Fc1's 27 tailor materials, each on 39 of its 126 hull parts), so a material only a few
-        bridge-overlay parts list is not offered.
+        to "T'Varo"), so a material only a few bridge-overlay parts list is not offered.
 
         A material skin puts that material, with its own default colours, on every hull part that lists it,
-        and on every hull part that lists none but wears one of the offered materials in `base`: the
-        Constitution's nacelles and side stanchions have empty lists and take the hull's material in game.
+        and on every hull part that lists none but wears one of the offered materials in `base` (a few
+        parts, such as damaged versions, have empty lists).
         Window pods, decals and the other parts keep their `base` style.
         """
         hull_parts = [

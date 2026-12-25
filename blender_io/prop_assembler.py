@@ -168,11 +168,12 @@ def import_prop(
         col["sto_tree_summary"] = tree_stats.summary()
 
     mset_cache: Dict[str, MsetFile] = {}
-    mesh_cache: Dict[Tuple[str, str, int, Tuple[Tuple[str, str], ...]], object] = {}
+    mesh_cache: Dict[Tuple[object, ...], object] = {}
     tex_cache: Dict[object, object] = {}
     all_objs: List[object] = []
 
-    def _get_or_build_mesh(mset_path: str, model_name: str, material_swaps: Dict[str, str]):
+    def _get_or_build_mesh(node: ObjlibInstanceNode):
+        mset_path, model_name = node.mset_path, node.model_name
         mset = mset_cache.get(mset_path)
         if mset is None:
             mset = parse_mset_bytes(vfs.read_bytes(mset_path), convert_coords=True, max_lod=lod_index)
@@ -192,23 +193,22 @@ def import_prop(
         lod = mod.lods[eff_lod_idx]
         model_stem = os.path.basename(mset_path).rsplit(".", 1)[0]
 
-        relevant_swaps = tuple(
-            sorted(
-                (raw_m.strip().lower(), material_swaps[raw_m.strip().lower()])
-                for raw_m in lod.materials
-                if raw_m.strip().lower() in material_swaps
-            )
-        )
-        cache_key = (mset_path.lower(), (mod.name or model_stem).lower(), eff_lod_idx, relevant_swaps)
+        # (material, what the prefab changes in it) per material slot of the model
+        used = []
+        for raw_m in lod.materials if import_materials else ():
+            eff_m = node.material_swaps.get(raw_m.strip().lower(), raw_m)
+            if eff_m != raw_m and not resolver.has_material_def(eff_m):
+                eff_m = raw_m
+            used.append((raw_m, eff_m, resolver.relevant_overrides(eff_m, node.overrides)))
+        cache_key = (mset_path.lower(), (mod.name or model_stem).lower(), eff_lod_idx, tuple(used))
         cached_mesh = mesh_cache.get(cache_key)
         if cached_mesh is not None:
             return cached_mesh
 
         mat_map = None
-        if import_materials and lod.materials:
+        if used:
             mat_map = {}
-            for raw_m in lod.materials:
-                eff_m = material_swaps.get(raw_m.strip().lower(), raw_m)
+            for raw_m, eff_m, overrides in used:
                 built = resolve_and_build_materials(
                     [eff_m],
                     resolver,
@@ -219,6 +219,8 @@ def import_prop(
                     pack_textures=pack_textures,
                     crunch_exe=crunch_exe,
                     tex_cache=tex_cache,
+                    overrides=overrides,
+                    as_costume=False,
                 )
                 if eff_m in built:
                     mat_map[raw_m] = built[eff_m]
@@ -237,6 +239,23 @@ def import_prop(
 
     identity_mat = _to_mathutils_matrix(np.eye(4, dtype=np.float64))
     animated = [0]
+
+    def _add_mesh(node: ObjlibInstanceNode, name: str, parent_obj, local_mat) -> None:
+        mesh = _get_or_build_mesh(node)
+        if mesh is None:
+            return
+        mesh_obj = bpy.data.objects.new(name[:63], mesh)
+        col.objects.link(mesh_obj)
+        if parent_obj is not None:
+            mesh_obj.parent = parent_obj
+        if tuple(node.model_scale) != (1.0, 1.0, 1.0):
+            local_mat = local_mat @ _to_mathutils_matrix(
+                cryptic_trs_to_blender_matrix_4x4((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), node.model_scale)
+            )
+        mesh_obj.matrix_local = local_mat
+        if node.tint is not None:
+            mesh_obj.color = (*node.tint, 1.0)  # read by the materials (Object Info), as on maps
+        all_objs.append(mesh_obj)
 
     def _spawn(node: ObjlibInstanceNode, parent_obj=None, is_root: bool = False, path: str = "") -> None:
         local_mat = (
@@ -260,25 +279,12 @@ def import_prop(
                 animated[0] += 1
 
             if node.mset_path:
-                mesh = _get_or_build_mesh(node.mset_path, node.model_name, node.material_swaps)
-                if mesh is not None:
-                    mesh_obj = bpy.data.objects.new((node.model_name or node.name)[:63], mesh)
-                    col.objects.link(mesh_obj)
-                    mesh_obj.parent = holder
-                    mesh_obj.matrix_local = identity_mat
-                    all_objs.append(mesh_obj)
+                _add_mesh(node, node.model_name or node.name, holder, identity_mat)
 
             for i, child in enumerate(node.children):
                 _spawn(child, parent_obj=holder, is_root=False, path=f"{path}#{i}")
         elif node.mset_path:
-            mesh = _get_or_build_mesh(node.mset_path, node.model_name, node.material_swaps)
-            if mesh is not None:
-                mesh_obj = bpy.data.objects.new(node.name[:63], mesh)
-                col.objects.link(mesh_obj)
-                if parent_obj is not None:
-                    mesh_obj.parent = parent_obj
-                mesh_obj.matrix_local = local_mat
-                all_objs.append(mesh_obj)
+            _add_mesh(node, node.name, parent_obj, local_mat)
 
     _spawn(root_node, parent_obj=None, is_root=True)
     col["sto_animated_parts"] = animated[0]

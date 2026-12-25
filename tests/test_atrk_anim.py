@@ -21,6 +21,7 @@ from STO_Blender.core.atrk import (
     parse_atrk_bytes,
 )
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
+from STO_Blender.core.skel import SkeletonData
 
 PIGGS_DIR = autodetect_piggs_dir()
 
@@ -260,6 +261,33 @@ def test_blender_52_slotted_action_builder_mocked(monkeypatch):
     rot_w = next(fc for fc in fcs if fc.data_path.endswith(".rotation_quaternion") and fc.array_index == 0)
     assert rot_w.keyframe_points.co[1] == pytest.approx(1.0)
     assert rot_w.keyframe_points.co[3] == pytest.approx(1.0)
+
+    # A bone placed by a mountpoint: its keys start from the skeleton's own rest pose, 2 ft back in X and
+    # half a turn about Blender Z. A mounted wrapper goes there too when the clip only has the part below it,
+    # and stays at its mountpoint when the clip has neither.
+    from STO_Blender.blender_io.armature_builder import CLIP_REST_KEY, MOUNTED_BONE_KEY
+
+    class _Bone(dict):
+        def __init__(self, name, parent=None, mounted=None):
+            super().__init__({CLIP_REST_KEY: [-2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], MOUNTED_BONE_KEY: mounted} if mounted else {})
+            self.name, self.parent = name, parent
+
+    class _Bones(list):
+        def get(self, name, default=None):
+            return next((b for b in self if b.name == name), default)
+
+    wrapper, other = _Bone("WingBase", mounted="Wing"), _Bone("Tail", mounted="Tail")
+    arm_data.bones = _Bones([_Bone("Base", mounted="Base"), wrapper, _Bone("Wing", parent=wrapper), other])
+    arm_obj.pose.bones.extend(types.SimpleNamespace(name=n, rotation_mode="XYZ") for n in ("WingBase", "Wing", "Tail"))
+    none = {f"{k}_{v}": np.zeros((0, n) if v == "values" else (0,), np.float32) for k, n in (("pos", 3), ("rot", 4), ("scale", 3)) for v in ("frames", "values")}
+    anim.tracks.append(BoneAnimTrack(bone_name="wing", **none))
+    act, slot = build_blender_action(anim, arm_obj, SkeletonData("s"), scale=0.5)
+    keys = {(fc.data_path.split('"')[1], fc.data_path.rsplit(".", 1)[1], fc.array_index): fc.keyframe_points.co for fc in act.layers[0].strips[0].channelbag(slot).fcurves}
+    assert {k[0] for k in keys} == {"Base", "WingBase"}
+    assert keys["Base", "location", 0] == [1.0, -1.0, 10.0, -0.5]
+    assert [abs(keys["Base", "rotation_quaternion", i][1]) for i in range(4)] == pytest.approx([0.0, 0.0, 0.0, 1.0])
+    assert keys["WingBase", "location", 0] == [1.0, -1.0]
+    assert [keys["WingBase", "rotation_quaternion", i][1] for i in range(4)] == [0.0, 0.0, 0.0, 1.0]
 
 
 def _install_fake_mathutils(monkeypatch):
@@ -538,6 +566,18 @@ def test_compressed_atrk_synthetic_roundtrip():
     assert np.allclose(empty.rot_values, [[0, 0, 0, 1]])
     assert np.allclose(grow.scale_values[:, 0], np.linspace(1.0, 2.0, frames), atol=1e-3)
     assert np.allclose(grow.scale_values[:, 1:], 1.0)
+
+
+def test_oldest_layout_without_data_size_and_scale():
+    import struct
+
+    def name(s: str) -> bytes:
+        return struct.pack("<I", len(s)) + s.encode() + b"\0"
+
+    bone = name("Hips") + struct.pack("<II", 1, 1) + struct.pack("<I3f", 0, 1, 2, 3) + struct.pack("<I4f", 7, 0, 0, 0, 1)
+    anim = parse_atrk_bytes(name("Dir/old_clip") + struct.pack("<I", 1) + bone + struct.pack("<I", 8))
+    assert [t.bone_name for t in anim.tracks] == ["Hips"] and anim.total_frames == 8
+    assert anim.tracks[0].pos_values.tolist() == [[1.0, 2.0, 3.0]] and len(anim.tracks[0].scale_frames) == 0
 
 
 def test_compressed_atrk_rejects_unknown_flag_and_truncation():

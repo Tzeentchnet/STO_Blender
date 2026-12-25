@@ -107,6 +107,8 @@ def assemble_rigged_costume(
             preferred_ctexs=getattr(part, "ctex_names", ()),
             tint_colors=getattr(part, "colors", None),
             skin_color=getattr(part, "skin_color", None),
+            overrides=getattr(part, "overrides", None),
+            as_costume=getattr(part, "as_costume", True),
         )
         if arm_obj is not None and objs:
             for obj in objs:

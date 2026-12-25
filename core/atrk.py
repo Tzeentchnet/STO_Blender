@@ -14,6 +14,8 @@ import numpy as np
 
 from .hogg import StoVfs
 
+STO_FPS = 30.0  # every clip, object loop and material animation runs on this clock
+
 _POS_KEY_DTYPE = np.dtype([("frame", "<u4"), ("val", "<3f4")])
 _ROT_KEY_DTYPE = np.dtype([("frame", "<u4"), ("val", "<4f4")])
 
@@ -202,9 +204,23 @@ class AnimTrackData:
     name: str
     version: int
     total_frames: int
-    fps: float = 30.0
+    fps: float = STO_FPS
     tracks: List[BoneAnimTrack] = field(default_factory=list)
     source_path: str = ""
+
+
+_MAX_BONE_NAME = 512
+
+
+def _is_name(data: bytes, pos: int, length: int) -> bool:
+    """Whether a printable, zero-terminated name of ``length`` bytes starts at ``pos + 4``."""
+    raw = data[pos + 4 : pos + 4 + length]
+    return (
+        0 < length <= _MAX_BONE_NAME
+        and data[pos + 4 + length : pos + 5 + length] == b"\0"
+        and raw.isascii()
+        and raw.decode("ascii").isprintable()
+    )
 
 
 def _read_key_block(
@@ -251,6 +267,7 @@ def parse_atrk_bytes(data: bytes, *, source_path: str = "") -> AnimTrackData:
     name = data[pos : pos + name_len].decode("utf-8", errors="ignore")
     pos += name_len + 1
 
+    has_scale = True
     if version >= 200:
         if pos + 8 > len(data):
             raise ValueError("ATRK v200 header truncated")
@@ -271,7 +288,6 @@ def parse_atrk_bytes(data: bytes, *, source_path: str = "") -> AnimTrackData:
                 name=name,
                 version=version,
                 total_frames=total_frames,
-                fps=30.0,
                 tracks=_build_compressed_tracks(raw, total_frames),
                 source_path=source_path,
             )
@@ -281,9 +297,15 @@ def parse_atrk_bytes(data: bytes, *, source_path: str = "") -> AnimTrackData:
     else:
         if pos + 8 > len(data):
             raise ValueError("ATRK legacy header truncated")
-        bone_cnt, _data_sz = struct.unpack_from("<II", data, pos)
-        pos += 8
+        bone_cnt, data_size = struct.unpack_from("<II", data, pos)
+        pos += 4
+        # The oldest clip (core_pistol_idol) has neither data_size nor scale keys: the first bone's name
+        # follows the bone count directly.
+        has_scale = not _is_name(data, pos, data_size)
+        if has_scale:
+            pos += 4
 
+    counts = struct.Struct("<III" if has_scale else "<II")
     tracks: List[BoneAnimTrack] = []
     max_frame = 0
     n_bytes = len(data)
@@ -293,13 +315,14 @@ def parse_atrk_bytes(data: bytes, *, source_path: str = "") -> AnimTrackData:
             raise ValueError(f"ATRK truncated reading bone name length at {pos}")
         (blen,) = struct.unpack_from("<I", data, pos)
         pos += 4
-        if blen > 512 or pos + blen + 1 + 12 > n_bytes:
+        if blen > _MAX_BONE_NAME or pos + blen + 1 + counts.size > n_bytes:
             raise ValueError(f"ATRK truncated reading bone entry at {pos}")
         bname = data[pos : pos + blen].decode("utf-8", errors="ignore")
         pos += blen + 1
 
-        pos_cnt, rot_cnt, scale_cnt = struct.unpack_from("<III", data, pos)
-        pos += 12
+        pos_cnt, rot_cnt, *rest = counts.unpack_from(data, pos)
+        scale_cnt = rest[0] if rest else 0
+        pos += counts.size
 
         pf, pv, pos = _read_key_block(data, pos, pos_cnt, _POS_KEY_DTYPE, 3)
         rf, rv, pos = _read_key_block(data, pos, rot_cnt, _ROT_KEY_DTYPE, 4)
@@ -333,7 +356,6 @@ def parse_atrk_bytes(data: bytes, *, source_path: str = "") -> AnimTrackData:
         name=name,
         version=version,
         total_frames=max(1, int(total_frames)),
-        fps=30.0,
         tracks=tracks,
         source_path=source_path,
     )

@@ -186,6 +186,38 @@ def test_prop_catalog_objlib_dyncostume_and_objects():
 
         drone = pcat.get_prop("dyncostume:Fx_Thol_Drone")
         assert drone is not None and drone.anim_count == 26
+
+        # 5. Dyncostume parts keep their textures and colours
+        leeta = pcat.resolve_animated_prop_parts(pcat.get_prop("dyncostume:Bajoran_Mirror_Admiral_Leeta_F_01"))[0]
+        assert any(p.overrides and p.overrides.textures for p in leeta) and any(p.colors for p in leeta)
+        assert all(p.model_name for p in leeta)
+        # Its skin parts carry clothing colours; the skin colour is that of the player costume it is made from
+        assert {p.skin_color for p in leeta} == {(182, 149, 138, 255)}
+        # Its material is a Materials.Bin record; a costume material of that name has a Vedek robe's textures
+        top = next(p for p in leeta if p.model_name == "Geo_Uniformu_Terran_Odyssey_Tactical_01")
+        assert top.material_name == "Character_Master_Fresnel_01" and not top.as_costume
+        resolver = pcat.resolver
+        robe = resolver.material_graph(top.material_name, (), top.overrides).texture_names()
+        drawn = resolver.material_graph(top.material_name, (), top.overrides, as_costume=False).texture_names()
+        assert any("Vedek" in t for t in robe) and not any("Vedek" in t for t in drawn)
+        assert "M_Uniformu_Terran_Odyssey_Tactical_01_D" in drawn
+        assert resolver.material_db.differs_as_costume(top.material_name)
+        assert not resolver.material_db.differs_as_costume("M_Uniformu_Terran_Odyssey_Tactical_01")
+
+        # 6. A costume's collision shape is not one of its parts
+        comm = pcat.resolve_animated_prop_parts(pcat.get_prop("costume:Fed_Commarray_Tier01"))[0]
+        assert comm and not any("collision" in p.model_name.lower() for p in comm)
+
+        # 7. Rooms named No_Coll / Room_Volume are real; editor markers are not listed; ModelScale is read
+        hall = pcat.search_props("Tzen_Ship_Hall_4way_01", category="PREFABS")[0]
+        assert hall.mesh_count > 40
+        assert pcat.search_props("Room_Volume", category="PREFABS")[0].mesh_count > 200
+        assert not [p for p in pcat.search_props("Anim_Node_Generic") if p.display_name.startswith("Anim_Node_Generic [")]
+        sign = next(p for p in pcat.search_props("Sector_Edgesignage_01") if p.source == "objlib")
+        node = pcat.resolve_objlib_tree(sign.uid)
+        assert node.model_scale == pytest.approx((0.5, 0.5, 0.5)) and node.tint is not None
+        # animated prefabs, including two whose record is laid out unusually
+        assert sum(p.is_prefab and p.animated_parts > 0 for p in pcat.props) > 5300
     finally:
         vfs.close()
 
@@ -384,7 +416,8 @@ def test_mocked_prop_assembler_instancing_and_swaps(monkeypatch):
         uid=1,
     )
 
-    col, objs = pa.import_prop(fake_vfs, None, fake_cat, entry, scale=0.5)
+    resolver = types.SimpleNamespace(has_material_def=lambda _m: True, relevant_overrides=lambda _m, _o: None)
+    col, objs = pa.import_prop(fake_vfs, resolver, fake_cat, entry, scale=0.5)
     assert col.name == "STO_Prop_DoorAssembly"
     assert col.custom["sto_tree_truncated"] is False
     assert len(objs) == 3
@@ -839,15 +872,30 @@ def test_collision_filter_keeps_collectors_and_collars():
         assert not is_helper(real), real
     for helper in (
         "_Brg_Ship_Floor_Plate_04_Coll",
-        "No_Coll",
+        "Coll_Wall",
         "_Tzenkethi_Dreadnaut_Ring_01_Coll",
         "Bridge_Spoke_02_Collision_Walls",
         "_Mu_Stairs_Collison",
         "_Risa_Ropebridge_Higher_01_Colll",
-        "Rope_No_Collsion",
         "_X_Collector_Coll",
     ):
         assert is_helper(helper), helper
+
+
+def test_helper_filter_keeps_drawn_geometry_without_collision():
+    from STO_Blender.core.props import is_collision_or_helper_name as is_helper
+
+    # Said to have no collision, or named like a volume: rooms and hulls that the game draws.
+    for real in (
+        "No_Coll",
+        "Brg_Table_No_Coll",
+        "Rope_No_Collsion",
+        "No_Mapsnap_No_Coll",
+        "Collision_Removal",
+        "Room_Volume",
+        "Delphic_Sphere_Interior_Platform_Spawn",
+    ):
+        assert not is_helper(real), real
 
 
 def test_light_marker_models_are_helpers():
@@ -860,6 +908,48 @@ def test_light_marker_models_are_helpers():
     # The light fixture geometry itself stays.
     assert not is_helper("_Gen_Weapons_Platform_Ulight_01", "_Gen_Weapons_Platform_ULight_01")
     assert not is_helper("Omni_Light_Fixture_01", "Omni_Light_Fixture_01")
+
+
+def test_objlib_tree_scale_tint_swaps_and_random_children():
+    from STO_Blender.core.props import compose_swaps
+
+    # Swaps chain from the inner group to the outer one, through placeholders too.
+    assert compose_swaps({"white": "A"}, {"a": "B", "c": "D"}) == {"white": "B", "a": "B", "c": "D"}
+
+    root, mid, leaf = _gd(1, [2, 3], mesh=False), _gd(2, [4], mesh=False), _gd(4)
+    root.material_swaps = {"steel": "Gold"}
+    root.texture_swaps = {"label_01": "Label_Qonos"}
+    root.tint_hsv = (0.0, 1.0, 1.0)
+    root.material_values = {"color1": (1.0, 0.0, 0.0, 1.0)}
+    mid.material_swaps = {"default": "Steel"}
+    mid.tint_hsv = (120.0, 1.0, 2.0)
+    leaf.model_scale = (5.0, 5.0, 5.0)
+    leaf.tint_offset_hsv = (120.0, 0.0, -1.0)
+    editor_only = _gd(3)
+    editor_only.hidden = True
+    cat = _synthetic_prop_catalog([root, mid, leaf, editor_only])
+    tree = cat.resolve_objlib_tree(1)
+    assert _count_meshes(tree) == 1  # the hidden model is left out ...
+    assert _count_meshes(cat.resolve_objlib_tree(1, skip_collision=False)) == 2  # ... unless asked for
+    node = tree.children[0].children[0]
+    assert node.material_swaps["default"] == "Gold" and node.material_swaps["steel"] == "Gold"
+    assert node.model_scale == (5.0, 5.0, 5.0) and node.scale == (1.0, 1.0, 1.0)
+    # The inner tint wins; an offset is added in HSV: (120 + 120, 1, 2 - 1) is blue.
+    assert node.tint == pytest.approx((0.0, 0.0, 1.0))
+    assert node.overrides.textures == (("label_01", "Label_Qonos"),)
+    assert node.overrides.values == (("color1", (1.0, 0.0, 0.0, 1.0)),)
+
+    # A RandomSelect group shows one child, the same one every time, and never an empty one.
+    groups = [_gd(1, [2, 2, 2, 2], mesh=False), _gd(2, [10, 11, 12, 13], mesh=False)]
+    groups[1].random_select = True
+    groups += [_gd(10), _gd(11), _gd(12, [10]), _gd(13, mesh=False)]
+    cat = _synthetic_prop_catalog(groups)
+    stats = ObjlibTreeStats()
+    tree = cat.resolve_objlib_tree(1, stats=stats)
+    picks = [n.children[0].uid for n in tree.children]
+    assert len(tree.children) == 4 and all(len(n.children) == 1 for n in tree.children)
+    assert set(picks) <= {10, 11, 12} and stats.instances == _count_meshes(tree)
+    assert picks == [n.children[0].uid for n in cat.resolve_objlib_tree(1).children]
 
 
 def test_objlib_tree_instance_limit_reports_truncation():

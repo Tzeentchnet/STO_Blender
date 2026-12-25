@@ -39,6 +39,13 @@ def compute_skel_world_matrices(
     return by_name
 
 
+# On a bone placed by a mountpoint (see `apply_mountpoint_overrides`): the way back to the skeleton's own rest
+# pose, which clips start from: the move (feet, Cryptic axes), then the turn (Blender quaternion w, x, y, z).
+CLIP_REST_KEY = "sto_clip_rest"
+# The bone that mountpoint names. It is this bone, or a part bone below it.
+MOUNTED_BONE_KEY = "sto_mounted_bone"
+
+
 def build_blender_armature(
     skel: SkeletonData,
     name: str,
@@ -89,6 +96,13 @@ def build_blender_armature(
     if getattr(arm_obj, "pose", None) is not None:
         for pb in arm_obj.pose.bones:
             pb.rotation_mode = "QUATERNION"
+    for bone in skel.bones:
+        if bone.skel_pos is None or bone.skel_quat is None:
+            continue
+        turn = _cryptic_quat_to_blender(bone.local_quat).inverted() @ _cryptic_quat_to_blender(bone.skel_quat)
+        move = (own - here for own, here in zip(bone.skel_pos, bone.local_pos))
+        arm_data.bones[bone.name][CLIP_REST_KEY] = [float(v) for v in (*move, *turn)]
+        arm_data.bones[bone.name][MOUNTED_BONE_KEY] = bone.mounted_bone
 
     arm_obj["sto_import_scale"] = float(scale)
     if skel_path:

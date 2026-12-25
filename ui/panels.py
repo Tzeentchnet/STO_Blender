@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import weakref
+
 import bpy
 from bpy.props import (
     BoolProperty,
@@ -16,7 +18,26 @@ from bpy.types import Panel, PropertyGroup, UIList
 
 from ..blender_io.ship_skins import KIT_SKIN_ACTIVE_KEY, kit_collection_of, kit_skin_list, vanity_shield_of
 from .operators import sync_browser_list
-from .preferences import draw_required_only_warning, get_vfs
+from .preferences import draw_required_only_warning, get_addon_prefs, get_vfs
+
+
+def _with_pref_default(name: str, fallback) -> dict:
+    """``get`` / ``set`` of a scene option that follows the add-on preference ``name`` until it is changed.
+
+    The scene's own value is kept in the hidden property ``<name>_own``.
+    """
+    own = f"{name}_own"
+
+    def get(self):
+        if self.is_property_set(own):
+            return getattr(self, own)
+        prefs = get_addon_prefs()
+        return getattr(prefs, name) if prefs else fallback
+
+    def set_(self, value):
+        setattr(self, own, value)
+
+    return {"get": get, "set": set_}
 
 
 def _on_filter_changed(self, context) -> None:
@@ -35,6 +56,7 @@ def _on_browser_index_changed(self, context) -> None:
 
 
 _ZONE_CATEGORY_ITEMS = [("ALL", "All", "All binned maps")]
+_zone_category_source = None  # weak reference to the catalog the list was made from
 
 
 def _zone_category_items(self, context):
@@ -42,8 +64,11 @@ def _zone_category_items(self, context):
     Blender's enum keeps valid string references."""
     from .preferences import peek_zone_catalog
 
+    global _zone_category_source
     catalog = peek_zone_catalog()
-    if catalog is not None and len(_ZONE_CATEGORY_ITEMS) == 1:
+    if catalog is not None and (_zone_category_source is None or _zone_category_source() is not catalog):
+        _zone_category_source = weakref.ref(catalog)
+        del _ZONE_CATEGORY_ITEMS[1:]
         for cat in catalog.categories():
             label = cat.replace("_", " ").title()
             _ZONE_CATEGORY_ITEMS.append((cat, label, f"Maps under bin/geobin/maps/{cat}/"))
@@ -269,13 +294,25 @@ class StoImporterSceneProps(PropertyGroup):
         default="Ship_Fed_Fe5",
     )
     lod_index: IntProperty(name="LOD", default=0, min=0, max=4)
-    import_scale: FloatProperty(name="Scale", default=0.3048, min=0.0001, max=100.0)
+    import_scale_own: FloatProperty(default=0.3048, min=0.0001, max=100.0, options={"HIDDEN"})
+    import_scale: FloatProperty(
+        name="Scale",
+        description="Blender units per game unit (foot). Starts at the value in the add-on preferences",
+        min=0.0001,
+        max=100.0,
+        **_with_pref_default("import_scale", 0.3048),
+    )
     import_materials: BoolProperty(name="Materials & Textures", default=True)
     import_normals: BoolProperty(name="Custom Normals", default=True)
     import_uvs: BoolProperty(name="UV Maps", default=True)
     import_vertex_colors: BoolProperty(name="Vertex Colors", default=True)
     import_weights: BoolProperty(name="Bone Weights", default=True)
-    prefer_htex: BoolProperty(name="Prefer High-Res (.htex)", default=True)
+    prefer_htex_own: BoolProperty(default=True, options={"HIDDEN"})
+    prefer_htex: BoolProperty(
+        name="Prefer High-Res (.htex)",
+        description="Use the .htex version of a texture when there is one. Starts at the value in the add-on preferences",
+        **_with_pref_default("prefer_htex", True),
+    )
     game_shader_graphs: BoolProperty(
         name="Game Shader Graphs",
         description=(
@@ -294,7 +331,12 @@ class StoImporterSceneProps(PropertyGroup):
         ),
         default=False,
     )
-    pack_textures: BoolProperty(name="Pack Textures (.blend)", default=True)
+    pack_textures_own: BoolProperty(default=True, options={"HIDDEN"})
+    pack_textures: BoolProperty(
+        name="Pack Textures (.blend)",
+        description="Store generated textures inside the .blend. Starts at the value in the add-on preferences",
+        **_with_pref_default("pack_textures", True),
+    )
     include_winpods: BoolProperty(name="Include Windows/Winpods", default=True)
     include_decals: BoolProperty(name="Include Decals/Nameplates", default=False)
     include_npc_ships: BoolProperty(

@@ -3,50 +3,19 @@
 from __future__ import annotations
 
 import math
-import struct
 
 import numpy as np
 import pytest
 
 from STO_Blender.core.hogg import StoVfs, autodetect_piggs_dir
 from STO_Blender.core.world_anim import (
-    ANIM_PROPS_SIZE,
-    OBJLIB_ANIM_TAIL_OFFSET,
     AnimLoop,
     loop_curves,
-    parse_objlib_anim,
     phase_seconds,
 )
 
 PIGGS_DIR = autodetect_piggs_dir()
 GONCRA = "bin/geobin/maps/solar_system/season_12/luk_goncra_bz_system/luk_goncra_bz_system.zone"
-
-
-def _objlib_record(values, translation_loop=0, local_space=0, present=1, size=ANIM_PROPS_SIZE) -> bytes:
-    tail = bytearray(OBJLIB_ANIM_TAIL_OFFSET)
-    tail += struct.pack("<II", present, size)
-    tail += struct.pack("<22f", *values) + bytes([translation_loop, local_space])
-    return bytes(8) + bytes(tail) + bytes(32)
-
-
-def _values(**kw):
-    v = [0.0] * 22
-    v[0] = kw.get("offset", -1.0)
-    for name, at in (("sway", 1), ("sway_t", 4), ("rot", 7), ("scale", 10), ("scale_t", 13), ("move", 16), ("move_t", 19)):
-        v[at : at + 3] = kw.get(name, [1.0, 1.0, 1.0] if name == "scale" else [0.0, 0.0, 0.0])
-    return v
-
-
-def test_parse_objlib_anim_reads_block_and_rejects_other_layouts():
-    rec = _objlib_record(_values(rot=[0.0, 0.0, -20.0]))
-    anim = parse_objlib_anim(rec, 8)
-    assert anim is not None and anim.rotation_time == (0.0, 0.0, -20.0) and anim.random_phase
-    assert anim.spin_axes() == [2] and anim.summary() == "spin Z 20s"
-    # absent, wrong size, or present but not moving
-    assert parse_objlib_anim(_objlib_record(_values(rot=[0, 0, 5]), present=0), 8) is None
-    assert parse_objlib_anim(_objlib_record(_values(rot=[0, 0, 5]), size=88), 8) is None
-    assert parse_objlib_anim(_objlib_record(_values()), 8) is None
-    assert parse_objlib_anim(b"\0" * 40, 8) is None
 
 
 def test_anim_loop_from_map_dict():

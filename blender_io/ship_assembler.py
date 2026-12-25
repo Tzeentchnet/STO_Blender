@@ -8,8 +8,9 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from ..core.atrk import parse_atrk_bytes
 from ..core.hogg import StoVfs
+from ..core.material_db import MaterialOverrides
 from ..core.materials import StoMaterialResolver
-from ..core.modelheaders import StoModelHeaders
+from ..core.modelheaders import Mountpoint, StoModelHeaders
 from ..core.mset import MsetFile, MsetModel, parse_mset_bytes, read_mset_model_names
 from ..core.ships import (
     RetailShipEntry,
@@ -36,13 +37,38 @@ from .ship_skins import PART_BONE_KEY, PART_MSET_KEY, PART_STYLE_KEY, record_kit
 FX_COSTUME_KEY = "sto_fx_costume"  # set on the armatures and meshes of a costume an FX spawns on the ship
 
 # Sub-LOD models end in _L1.._L4, sometimes zero-padded or with a stray underscore (_L002, _L2_).
-_SUB_LOD_SUFFIX_RE = re.compile(r"_l0*[1-4]_?$", re.IGNORECASE)
+_SUB_LOD_SUFFIX_RE = re.compile(r"_l0*([1-4])_?$", re.IGNORECASE)
 # Models never drawn in game: hidden copies (_HIDDEN, _HIDDEN_0) and collision meshes (_COLL, _L2_COLL).
 _UNDRAWN_SUFFIX_RE = re.compile(r"(_hidden(_\d+)?|_coll)$", re.IGNORECASE)
 _SLOT_TOKEN_RE = re.compile(
     r"_(saucer[a-z]*winpods|hullwinpods|missionpodwinpods|saucer[a-z]*|hull|nacelle[a-z]*|stanchion[a-z]*|missionpod|pylon[a-z]*|winpods|bridge|neck|deflector)",
     re.IGNORECASE,
 )
+
+
+def _models_at_lod(models: List[MsetModel], lod_index: int) -> List[MsetModel]:
+    """One model per piece, at the wanted detail level.
+
+    A piece keeps its lower detail either in the model itself (extra LODs) or in models of their own named
+    `<piece>_L1`, `<piece>_L2`, ... Importing those next to the piece would stack every level on it, so
+    each piece is replaced by its most reduced version that is not beyond `lod_index`.
+    """
+    base = [m for m in models if not _SUB_LOD_SUFFIX_RE.search(m.name.strip())]
+    if not base:
+        return models
+    if lod_index <= 0:
+        return base
+    subs: Dict[str, Dict[int, MsetModel]] = {}
+    for m in models:
+        hit = _SUB_LOD_SUFFIX_RE.search(m.name.strip())
+        if hit and m.lods:
+            subs.setdefault(m.name.strip()[: hit.start()].lower(), {}).setdefault(int(hit.group(1)), m)
+    out: List[MsetModel] = []
+    for m in base:
+        own = len(m.lods) - 1  # the lowest detail level the model holds itself
+        levels = [k for k in subs.get(m.name.strip().lower(), ()) if own < k <= lod_index]
+        out.append(subs[m.name.strip().lower()][max(levels)] if levels else m)
+    return out
 
 
 def _filter_mset_models(
@@ -64,6 +90,9 @@ def _filter_mset_models(
         low_target = target_model_name.strip().lower()
         exact = [m for m in models if m.name.strip().lower() == low_target]
         if exact:
+            if skip_sub_lods and lod_index > 0 and not _SUB_LOD_SUFFIX_RE.search(low_target):
+                family = [m for m in models if _SUB_LOD_SUFFIX_RE.sub("", m.name.strip()).lower() == low_target]
+                return _models_at_lod(family, lod_index)
             return exact
 
     filtered = list(models)
@@ -72,12 +101,7 @@ def _filter_mset_models(
         if non_hidden:
             filtered = non_hidden
 
-    if skip_sub_lods and lod_index == 0:
-        base_models = [m for m in filtered if not _SUB_LOD_SUFFIX_RE.search(m.name)]
-        if base_models:
-            filtered = base_models
-
-    return filtered
+    return _models_at_lod(filtered, lod_index) if skip_sub_lods else filtered
 
 
 def _part_x_extent_lookup(vfs: StoVfs, part_meshes: Dict[str, Tuple[str, Optional[str]]]):
@@ -139,11 +163,14 @@ def import_mset_from_vfs(
     preferred_ctexs: Sequence[str] = (),
     tint_colors: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     skin_color: Optional[Tuple[int, int, int, int]] = None,
+    overrides: Optional[MaterialOverrides] = None,
+    as_costume: bool = True,
     exclude_model_names: Optional[Set[str]] = None,
 ) -> List[object]:
     """Import an .mset from StoVfs into Blender objects.
 
     `exclude_model_names` (lowercase) are skipped: a kit part's copies of models another part imports.
+    `as_costume`: the materials may be costume materials (see `MaterialDatabase.resolve_graph`).
     """
     raw = vfs.read_bytes(vfs_path)
     mset: MsetFile = parse_mset_bytes(raw, convert_coords=True, max_lod=lod_index)
@@ -181,6 +208,8 @@ def import_mset_from_vfs(
                 preferred_ctexs=preferred_ctexs,
                 tint_colors=tint_colors,
                 skin_color=skin_color,
+                overrides=overrides,
+                as_costume=as_costume,
             )
 
         mod_bone_names = bone_names
@@ -250,7 +279,7 @@ def import_retail_ship(
         skel_data = parse_skel_bytes(vfs.read_bytes(skel_path))
         skel_bone_names = [b.name for b in skel_data.bones]
         part_bones: List[str] = []
-        part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+        part_mountpoints: Dict[str, Dict[str, Mountpoint]] = {}
         part_meshes: Dict[str, Tuple[str, Optional[str]]] = {}
         skinned_bones: set[str] = set()
         for part in parts:
@@ -323,6 +352,7 @@ def import_retail_ship(
             material_override=part.material_name,
             preferred_ctexs=part.ctex_names,
             tint_colors=part.colors,
+            overrides=part.overrides,
             model_headers=model_headers,
             skel_bone_lookup=skel_bone_lookup or None,
             fallback_bone=part_bone_name or "Hull",
@@ -463,6 +493,7 @@ def attach_fx_costumes(
                 material_override=spec.material_name,
                 preferred_ctexs=spec.ctex_names,
                 tint_colors=spec.colors,
+                overrides=spec.overrides,
                 skel_bone_lookup=sub_lookup,
                 fallback_bone=sub_bone,
                 **mesh_options,
@@ -599,7 +630,7 @@ def assemble_ship_kit(
             skel_data = parse_skel_bytes(vfs.read_bytes(skel_match))
             skel_bone_names = [b.name for b in skel_data.bones]
             part_bones: List[str] = []
-            part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]] = {}
+            part_mountpoints: Dict[str, Dict[str, Mountpoint]] = {}
             part_meshes: Dict[str, Tuple[str, Optional[str]]] = {}
             skinned_bones: set[str] = set()
             seen_slots: set[str] = set()
@@ -721,6 +752,7 @@ def assemble_ship_kit(
             fallback_bone=part_bone_name or "Hull",
             material_override=style.material_name if style is not None else "",
             preferred_ctexs=style.ctex_names if style is not None else (),
+            overrides=style.overrides if style is not None else None,
             tint_colors=style.colors if style is not None else None,
         )
         if not objs:

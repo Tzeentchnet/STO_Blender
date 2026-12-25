@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 @dataclass(slots=True)
@@ -16,6 +17,11 @@ class BoneNode:
     local_pos: Tuple[float, float, float]   # Cryptic space (x, y, z)
     local_quat: Tuple[float, float, float, float]  # (x, y, z, w)
     flags: int
+    # Of a bone that a mountpoint placed: the skeleton's own position and rotation, which clips start
+    # from, and the bone the mountpoint names (this one, or a part bone below this wrapper).
+    skel_pos: Optional[Tuple[float, float, float]] = None
+    skel_quat: Optional[Tuple[float, float, float, float]] = None
+    mounted_bone: str = ""
 
 
 @dataclass(slots=True)
@@ -104,14 +110,60 @@ def _quat_rotate_vec3(
     )
 
 
+Quat = Tuple[float, float, float, float]
+
+
+def _quat_mul(a: Quat, b: Quat) -> Quat:
+    """Hamilton product `a * b` of `(x, y, z, w)` quaternions."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _quat_conj(q: Quat) -> Quat:
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def mountpoint_quat(pyr: Sequence[float]) -> Quat:
+    """A mountpoint's `(pitch, yaw, roll)` as a bone's stored (conjugate) quaternion.
+
+    The bone turns by `R_y(yaw) @ R_x(-pitch) @ R_z(-roll)`: a map placement's matrix with pitch and roll
+    reversed. Of all axis orders and signs only this one lets the five nacelles of Ship_Bau_Baud1, set
+    evenly around the hull, share one orientation (0.0 degrees), and it matches the four Ship_Ela_Eb1x
+    nacelles whose skeleton already holds the same turn (0.7 degrees).
+    """
+    hp, hy, hr = (0.5 * float(a) for a in pyr[:3])
+    qx: Quat = (math.sin(-hp), 0.0, 0.0, math.cos(hp))
+    qy: Quat = (0.0, math.sin(hy), 0.0, math.cos(hy))
+    qz: Quat = (0.0, 0.0, math.sin(-hr), math.cos(hr))
+    return _quat_conj(_quat_mul(_quat_mul(qy, qx), qz))
+
+
 def apply_mountpoint_overrides(
     skel: SkeletonData,
-    part_mountpoints: Dict[str, Dict[str, Tuple[float, float, float]]],
+    part_mountpoints: Dict[str, Dict[str, Sequence[float]]],
     part_bones: Iterable[str] = (),
     skinned_bones: Iterable[str] = (),
     part_x_extent: Optional[Callable[[str], Optional[Tuple[float, float]]]] = None,
 ) -> SkeletonData:
-    """Return a copy of `skel` with child bone positions overridden from per-part Mountpoints.
+    """Return a copy of `skel` with child bones placed (and turned) by per-part Mountpoints.
+
+    A mountpoint is `(x, y, z)` or `(x, y, z, pitch, yaw, roll)` in the space of the part that has it.
+
+    Mountpoints only place what a clip leaves alone. A clip that has a bone places it from the skeleton's
+    own rest pose, mountpoint included: `Ship_Fc3r_Combine` moves the saucer from the skeleton's rest
+    position, 259 ft away, to exactly the mountpoint, and about 9,700 keys on 54 ship skeletons are exactly
+    the mountpoint's rotation. So a moved bone keeps the skeleton's values (`skel_pos`, `skel_quat`), and
+    the clip builder starts from those.
+
+    A part behind a wrapper bone only gets the mountpoint's position: with its rotation the Borg
+    `Ship_Brg_Bd3` cubes would face inside out and the Ba'ul `Ship_Bau_Baud1_Type1b` arms, which its clips
+    keep folded, would stick through the hull.
 
     `part_x_extent(bone_lower)` may return a part mesh's `(min_x, max_x)` in its own bone space. It is
     asked only when a mountpoint would move that part bone across the centerline, to catch mountpoints
@@ -156,8 +208,9 @@ def apply_mountpoint_overrides(
             cur = bn.parent_index
         return (px, py, pz)
 
-    def _checked_mp(t_idx: int, p_idx: int, mp_pos: Tuple[float, float, float]) -> Tuple[float, float, float]:
-        """Mirror `mp_pos` in x when it would put part bone `t_idx`'s mesh wholly on the wrong side."""
+    def _checked_mp(t_idx: int, p_idx: int, mp: Sequence[float]) -> Tuple[float, float, float]:
+        """The position of `mp`, mirrored in x when it would put part bone `t_idx`'s mesh on the wrong side."""
+        mp_pos = (mp[0], mp[1], mp[2])
         if part_x_extent is None:
             return mp_pos
         t_low = bones[t_idx].name.lower()
@@ -178,7 +231,7 @@ def apply_mountpoint_overrides(
     ]
     valid_parents.sort(key=lambda item: by_name[item[0]])
 
-    overridden_bones: set[int] = set()
+    overridden_bones: Dict[int, int] = {}  # bone moved -> bone its mountpoint names
     for pbone_l, mps in valid_parents:
         p_idx = by_name[pbone_l]
 
@@ -189,10 +242,12 @@ def apply_mountpoint_overrides(
             b_low = b.name.lower()
             if b_low in mps and b_low not in skinned_set:
                 b.local_pos = _checked_mp(b.index, p_idx, mps[b_low])
-                overridden_bones.add(b.index)
+                if len(mps[b_low]) >= 6:
+                    b.local_quat = mountpoint_quat(mps[b_low][3:6])
+                overridden_bones[b.index] = b.index
 
         # Pass 2: wrapped descendants via non-part Base/Crank wrapper bones
-        for mp_key, mp_pos in mps.items():
+        for mp_key, mp in mps.items():
             b_idx = by_name.get(mp_key)
             if b_idx is None or bones[b_idx].parent_index == p_idx or mp_key in skinned_set:
                 continue
@@ -218,15 +273,20 @@ def apply_mountpoint_overrides(
             if direct_child_idx in overridden_bones:
                 continue
 
-            mp_pos = _checked_mp(b_idx, p_idx, mp_pos)
+            mp_pos = _checked_mp(b_idx, p_idx, mp)
+            dc = bones[direct_child_idx]
             cur_rel = _rel_pos_from_ancestor(b_idx, p_idx)
             dx = mp_pos[0] - cur_rel[0]
             dy = mp_pos[1] - cur_rel[1]
             dz = mp_pos[2] - cur_rel[2]
-            dc = bones[direct_child_idx]
             dc.local_pos = (dc.local_pos[0] + dx, dc.local_pos[1] + dy, dc.local_pos[2] + dz)
-            overridden_bones.add(direct_child_idx)
+            overridden_bones[direct_child_idx] = b_idx
 
+    for idx, mounted_idx in overridden_bones.items():
+        b, own = bones[idx], skel.bones[idx]
+        if max(abs(x - y) for x, y in zip((*b.local_pos, *b.local_quat), (*own.local_pos, *own.local_quat))) < 1e-4:
+            continue
+        b.skel_pos, b.skel_quat, b.mounted_bone = own.local_pos, own.local_quat, bones[mounted_idx].name
     return SkeletonData(name=skel.name, bones=bones)
 
 
